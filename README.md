@@ -62,7 +62,8 @@ Up to six phones held sideways, three guns, and hit detection by camera.
 Every push to `main` runs `.github/workflows/android.yml`: it builds the APK, signs it with
 `signing/release.jks` (password in the `KEYSTORE_PASSWORD` secret) and publishes it as the
 latest GitHub release. The app checks that release when it opens or comes back to the front and offers
-"Update now". The repo has to be public for that to work.
+"Update now"; the start screen also has a **Check for updates** button that says what it found.
+The repo has to be public for that to work. Android asks the player to confirm each install.
 
 ## Layout
 

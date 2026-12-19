@@ -243,7 +243,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
     override fun onResume() {
         super.onResume()
         // Look for a newer version whenever the app comes to the front, but never mid-game.
-        if (!inGame && !inRoom) Updater.check(this)
+        if (!inGame && !inRoom) Updater.check(this, report = { statusText.text = it })
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -390,6 +390,14 @@ class MainActivity : ComponentActivity(), Net.Listener {
         statusText = label("One phone hosts, the others join.", 14f, Color.rgb(210, 210, 210))
         leftColumn.addView(statusText, row(8))
         leftColumn.addView(label("Version " + BuildConfig.VERSION_NAME, 11f, Color.rgb(140, 140, 140)), row(8))
+        // Says what it finds in the status line above, so there's never any doubt whether it looked.
+        val updateLink = label("Check for updates", 13f, Color.rgb(100, 180, 255), bold = true).apply {
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener {
+                if (!inRoom) Updater.check(this@MainActivity, manual = true, report = { statusText.text = it })
+            }
+        }
+        leftColumn.addView(updateLink, row(0))
 
         // Not in a room yet
         startColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }

@@ -24,6 +24,11 @@ android {
         versionName = "0.1.$buildNumber"
         // "owner/repo" the app checks for a newer APK. Empty = no update check.
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
+        // Phones only: leaving out the emulator (x86) builds of the camera and detector libraries
+        // takes a big bite out of the download.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
