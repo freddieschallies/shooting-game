@@ -326,8 +326,8 @@ class MainActivity : ComponentActivity(), Net.Listener {
             setMargins(dp(side), 0, 0, dp(20))
         })
 
-        // Scope, above reload. Sniper only.
-        scopeBtn = roundButton("SCOPE", 11f, BUTTON_GREY, 2)
+        // Aim, above reload: looks down the sights (pistol, rifle) or through the scope (sniper).
+        scopeBtn = roundButton("AIM", 11f, BUTTON_GREY, 2)
         scopeBtn.setOnClickListener { setScoped(!scoped) }
         root.addView(scopeBtn, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.BOTTOM or Gravity.START).apply {
             setMargins(dp(side), 0, 0, dp(100))
@@ -601,8 +601,9 @@ class MainActivity : ComponentActivity(), Net.Listener {
         weaponBar.visibility = game
         fireBtn.visibility = game
         reloadBtn.visibility = game
-        scopeBtn.visibility = if (inGame && weapon == Weapon.SNIPER) View.VISIBLE else View.GONE
-        val zoomButtons = if (inGame && scoped) View.VISIBLE else View.GONE
+        scopeBtn.visibility = game
+        scopeBtn.text = if (weapon == Weapon.SNIPER) "SCOPE" else "AIM"
+        val zoomButtons = if (inGame && scoped && weapon == Weapon.SNIPER) View.VISIBLE else View.GONE
         zoomInBtn.visibility = zoomButtons
         zoomOutBtn.visibility = zoomButtons
         scopeBtn.background = circle(if (scoped) Color.argb(220, 255, 159, 10) else BUTTON_GREY, 2)
@@ -733,11 +734,16 @@ class MainActivity : ComponentActivity(), Net.Listener {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    /** The scope zooms the real camera, so the body detector sees further too. */
+    /** Aiming zooms the real camera, so the body detector sees further too. */
     private fun applyZoom() {
         val cam = camera
         val maxZoom = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
-        val target = if (scoped) max(1f, min(ZOOM_LEVELS[zoomIndex], maxZoom)) else 1f
+        val wanted = when (weapon) {
+            Weapon.SNIPER -> ZOOM_LEVELS[zoomIndex]
+            Weapon.RIFLE -> RIFLE_AIM_ZOOM
+            Weapon.PISTOL -> PISTOL_AIM_ZOOM
+        }
+        val target = if (scoped) max(1f, min(wanted, maxZoom)) else 1f
         try {
             cam?.cameraControl?.setZoomRatio(target)
         } catch (e: Exception) {
@@ -746,16 +752,18 @@ class MainActivity : ComponentActivity(), Net.Listener {
     }
 
     private fun setScoped(on: Boolean) {
-        val want = on && inGame && alive && !reloading && weapon == Weapon.SNIPER
+        val want = on && inGame && alive && !reloading
         if (want == scoped) return
         scoped = want
+        // The pistol and rifle swing up to the eye, or back down to the hip.
+        if (weapon != Weapon.SNIPER) hud.weaponSwitched()
         applyZoom()
         pushHud()
         refreshControls()
     }
 
     private fun changeZoom(step: Int) {
-        if (!scoped) return
+        if (!scoped || weapon != Weapon.SNIPER) return
         val maxZoom = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
         val next = zoomIndex + step
         if (next < 0 || next >= ZOOM_LEVELS.size) return
@@ -1386,6 +1394,10 @@ class MainActivity : ComponentActivity(), Net.Listener {
         /** Sniper scope zoom steps. The camera's own limit caps the top end. */
         val ZOOM_LEVELS = floatArrayOf(2f, 3f, 4f, 6f, 8f, 10f)
         const val DEFAULT_ZOOM_INDEX = 2
+
+        /** How much the camera zooms when you look down the sights. */
+        const val PISTOL_AIM_ZOOM = 1.5f
+        const val RIFLE_AIM_ZOOM = 2f
 
         /** Match lengths the host can pick, in minutes. */
         val MATCH_LENGTHS = intArrayOf(3, 5, 10)

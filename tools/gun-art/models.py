@@ -131,7 +131,7 @@ def pistol():
     hand_on_grip(m, -0.008, 0.024, 17)
     return m, (0, .0135, .1925)
 
-def rifle():
+def rifle(ads=False):
     m = Model()
     # receivers
     m.box(-.0160, .0160, -.018, .030, 0, .200, r=.004, mat=1)
@@ -171,8 +171,12 @@ def rifle():
     # red dot sight
     m.box(-.0120, .0120, .037, .052, .074, .116, r=.002, mat=1)
     m.cyl([0, .069, .060], [0, .069, .130], .0190, mat=1, rd=.003)
-    m.cyl([0, .069, .050], [0, .069, .0665], .0150, mat=6, op=1)
-    m.cyl([0, .069, .1235], [0, .069, .140], .0150, mat=6, op=1)
+    if ads:
+        # Looking down the sights: the tube is open, so you see through it.
+        m.cyl([0, .069, .040], [0, .069, .150], .0172, mat=9, op=1)
+    else:
+        m.cyl([0, .069, .050], [0, .069, .0665], .0150, mat=6, op=1)
+        m.cyl([0, .069, .1235], [0, .069, .140], .0150, mat=6, op=1)
     m.cyl([0, .086, .095], [0, .0965, .095], .0072, mat=1, rd=.001)
     m.cyl([.017, .069, .095], [.0285, .069, .095], .0072, mat=1, rd=.001)
     hand_on_grip(m, -0.052, 0.030, 22)
@@ -222,9 +226,12 @@ def sniper():
     support_hand(m, -0.052, 0.300, 0.0245)
     return m, (0, 0, .905)
 
-MODELS = {'pistol': pistol, 'rifle': rifle, 'sniper': sniper}
+MODELS = {'pistol': pistol, 'rifle': rifle, 'sniper': sniper, 'pistol_ads': pistol, 'rifle_ads': lambda: rifle(ads=True)}
 POSES = {
     'pistol': (0.115, -0.092, 0.225, -5.0, 4.0),
     'rifle': (0.190, -0.150, 0.275, -7.0, 4.0),
     'sniper': (0.190, -0.165, 0.300, -7.0, 4.0),
+    # Aiming down the sights: the gun is dead centre, with the eye on the line of the sights.
+    'pistol_ads': (0.0, -0.0318, 0.175, 0.0, 0.0),
+    'rifle_ads': (0.0, -0.069, 0.008, 0.0, 0.0),
 }

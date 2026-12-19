@@ -174,11 +174,12 @@ class HudView(context: Context) : View(context) {
         val stunned = alive && now < stunnedUntil
         val zone = if (alive) aimZone() else PoseAim.Zone.NONE
 
-        if (scoped) {
+        if (scoped && weapon == Weapon.SNIPER) {
             drawScope(c, w, h, zone)
         } else {
-            if (alive) drawGun(c, w, h, now, stunned)
-            drawCrosshair(c, cx, cy, zone, stunned)
+            // For the pistol and rifle, "scoped" means the gun is up at the eye, looking down the sights.
+            if (alive) drawGun(c, w, h, now, stunned, scoped)
+            if (scoped) drawSightDot(c, cx, cy, zone, stunned) else drawCrosshair(c, cx, cy, zone, stunned)
         }
 
         // Red flash when you take a hit
@@ -253,7 +254,7 @@ class HudView(context: Context) : View(context) {
         }
     }
 
-    private fun drawGun(c: Canvas, w: Float, h: Float, now: Long, stunned: Boolean) {
+    private fun drawGun(c: Canvas, w: Float, h: Float, now: Long, stunned: Boolean, sights: Boolean) {
         val kickAge = (now - kickAt).toFloat()
         val kick = if (kickAge >= 0f && kickAge < 600f) kickAmount * exp(-kickAge / 80f) else 0f
 
@@ -270,7 +271,7 @@ class HudView(context: Context) : View(context) {
         val swayX = 4f * d * sin(t * 1.3f)
         val swayY = 3f * d * sin(t * 2.1f)
 
-        gun.draw(c, w, h, weapon.ordinal, kick, min(1f, dip + switchDrop), swayX, swayY)
+        gun.draw(c, w, h, weapon.ordinal, kick, min(1f, dip + switchDrop), swayX, swayY, sights)
 
         // Muzzle flash
         if (kickAge >= 0f && kickAge < 60f) {
@@ -280,7 +281,7 @@ class HudView(context: Context) : View(context) {
                 Weapon.RIFLE -> 0.065f
                 Weapon.SNIPER -> 0.090f
             }
-            val r = max(metres * gun.muzzleScale, 12f * d)
+            val r = max(metres * gun.muzzleScale, 12f * d) * (if (sights) 0.5f else 1f)
             val mx = gun.muzzleX
             val my = gun.muzzleY
             glow.shader = RadialGradient(
@@ -289,19 +290,22 @@ class HudView(context: Context) : View(context) {
                 Shader.TileMode.CLAMP
             )
             c.drawCircle(mx, my, r * 2.4f, glow)
-            path.rewind()
-            for (i in 0 until 16) {
-                val angle = flashSpin + i * (PI.toFloat() / 8f)
-                val rr = if (i % 2 == 0) r else r * 0.42f
-                val x = mx + cos(angle) * rr
-                val y = my + sin(angle) * rr
-                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            // Up at the eye the muzzle is hidden behind the gun, so only the glow shows.
+            if (!sights) {
+                path.rewind()
+                for (i in 0 until 16) {
+                    val angle = flashSpin + i * (PI.toFloat() / 8f)
+                    val rr = if (i % 2 == 0) r else r * 0.42f
+                    val x = mx + cos(angle) * rr
+                    val y = my + sin(angle) * rr
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                path.close()
+                fill.color = Color.argb(230, 255, 170, 40)
+                c.drawPath(path, fill)
+                fill.color = Color.argb(240, 255, 245, 200)
+                c.drawCircle(mx, my, r * 0.38f, fill)
             }
-            path.close()
-            fill.color = Color.argb(230, 255, 170, 40)
-            c.drawPath(path, fill)
-            fill.color = Color.argb(240, 255, 245, 200)
-            c.drawCircle(mx, my, r * 0.38f, fill)
         }
     }
 
@@ -353,6 +357,34 @@ class HudView(context: Context) : View(context) {
             c.drawText(label, cx, cy - 124f * d, text)
         }
         text.color = Color.WHITE
+    }
+
+    /** Looking down the sights: the aiming mark sits on the gun's own sight, dead centre. */
+    private fun drawSightDot(c: Canvas, cx: Float, cy: Float, zone: PoseAim.Zone, stunned: Boolean) {
+        val onTarget = when {
+            stunned -> Color.rgb(150, 150, 150)
+            zone == PoseAim.Zone.HEAD -> GOLD
+            zone == PoseAim.Zone.BODY -> RED
+            else -> 0
+        }
+        if (weapon == Weapon.RIFLE) {
+            // The red dot in the tube, with a ring round it when it's on someone
+            glow.shader = RadialGradient(cx, cy, 9f * d, Color.argb(120, 255, 40, 30), Color.argb(0, 255, 40, 30), Shader.TileMode.CLAMP)
+            c.drawCircle(cx, cy, 9f * d, glow)
+            fill.color = if (stunned) Color.rgb(150, 150, 150) else Color.rgb(255, 45, 35)
+            c.drawCircle(cx, cy, 3f * d, fill)
+            if (onTarget != 0) {
+                line.color = onTarget
+                line.strokeWidth = 2f * d
+                c.drawCircle(cx, cy, 11f * d, line)
+            }
+        } else {
+            // The pistol's front sight: a small dot that lights up on a body or a head
+            fill.color = Color.argb(170, 0, 0, 0)
+            c.drawCircle(cx, cy, 3.4f * d, fill)
+            fill.color = if (onTarget != 0) onTarget else Color.WHITE
+            c.drawCircle(cx, cy, 2.2f * d, fill)
+        }
     }
 
     private fun drawCrosshair(c: Canvas, cx: Float, cy: Float, zone: PoseAim.Zone, stunned: Boolean) {

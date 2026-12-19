@@ -30,6 +30,8 @@ Up to six phones held sideways, three guns, and hit detection by camera.
   | Rifle | 30 | 12 | 24 | keeps firing while held |
   | Sniper | 5 | 75 | 100 | one slow shot at a time |
 
+- **Aim**: with the pistol or rifle, the AIM button brings the gun up to your eye to look down the
+  sights, and zooms the camera a little (pistol 1.5x, rifle 2x through its red dot).
 - **Sniper scope**: the SCOPE button zooms the real camera in. Plus and minus step the zoom
   through 2x, 3x, 4x, 6x, 8x and 10x, up to whatever the phone's camera allows.
 - **Land a hit** and that player's name and health bar pop up above the crosshair for a moment.
