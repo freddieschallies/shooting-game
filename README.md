@@ -21,6 +21,8 @@ Two phones held sideways, three guns, a health bar, and hit detection.
 - **Sniper scope**: the SCOPE button zooms the real camera in. Plus and minus step the zoom
   through 2x, 3x, 4x, 6x, 8x and 10x, up to whatever the phone's camera allows.
 - **Take a hit** and you can't shoot for 3 seconds. You can still be hit during that time.
+- **Land a hit** and the other player's health bar pops up above the crosshair for a moment.
+- **A gun in your hands**: rendered 3D pictures of each gun, with recoil and a muzzle flash.
 - **Health 100.** Knocked out players are back after 5 seconds with full ammo.
 - **Host / Join** links two phones directly (Bluetooth and Wi-Fi Direct). No router or internet needed.
 - **Practice on my own** runs without a second phone, to try the aiming.
@@ -43,7 +45,8 @@ Two phones held sideways, three guns, a health bar, and hit detection.
 
 Every push to `main` runs `.github/workflows/android.yml`: it builds the APK, signs it with
 `signing/release.jks` (password in the `KEYSTORE_PASSWORD` secret) and publishes it as the
-latest GitHub release. The app checks that release when it opens and offers "Update now".
+latest GitHub release. The app checks that release when it opens or comes back to the front and offers
+"Update now". The repo has to be public for that to work.
 
 ## Layout
 
@@ -51,7 +54,8 @@ latest GitHub release. The app checks that release when it opens and offers "Upd
 - `PoseAim.kt` — is there a body under the crosshair?
 - `Net.kt` — phone-to-phone link
 - `HudView.kt` — crosshair, sniper scope, health, ammo, score
-- `GunRenderer.kt` — draws the gun in your hand
+- `GunSprites.kt` — draws the gun in your hands
+- `tools/gun-art/` — the 3D models and renderer the gun pictures come from (not part of the app build)
 - `Weapon.kt` — the three guns and their numbers
 - `Updater.kt` — auto-update from GitHub releases
 - `Sfx.kt` — sounds

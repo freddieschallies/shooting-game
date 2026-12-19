@@ -96,6 +96,12 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private var stunnedUntil = 0L
     private var zoomIndex = DEFAULT_ZOOM_INDEX
 
+    /** The other player's health as far as this phone knows; their phone sends the true value after each hit. */
+    private var enemyHealth = MAX_HEALTH
+
+    /** The other player is knocked out until this time, so shots at them don't count. */
+    private var enemyDownUntil = 0L
+
     private val reloadDone = Runnable {
         reloading = false
         ammo[weapon.ordinal] = weapon.magSize
@@ -106,7 +112,14 @@ class MainActivity : ComponentActivity(), Net.Listener {
         alive = true
         health = MAX_HEALTH
         refillAll()
+        net.send("HP:$health")
         pushHud()
+    }
+
+    /** Practice mode: the pretend opponent gets back up. */
+    private val practiceRespawn = Runnable {
+        enemyHealth = MAX_HEALTH
+        hud.enemyHealth = MAX_HEALTH
     }
 
     /** Keeps the rifle firing while the trigger is held. */
@@ -147,13 +160,17 @@ class MainActivity : ComponentActivity(), Net.Listener {
 
         val missing = neededPermissions().filter { !hasPermission(it) }
         if (missing.isEmpty()) startCamera() else permissionRequest.launch(missing.toTypedArray())
-
-        Updater.check(this)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Look for a newer version whenever the app comes to the front, but never mid-game.
+        if (!inGame) Updater.check(this)
     }
 
     override fun onPause() {
@@ -487,6 +504,9 @@ class MainActivity : ComponentActivity(), Net.Listener {
         deaths = 0
         stunnedUntil = 0L
         readyAt = 0L
+        enemyHealth = MAX_HEALTH
+        hud.enemyHealth = MAX_HEALTH
+        enemyDownUntil = 0L
         zoomIndex = DEFAULT_ZOOM_INDEX
         refillAll()
         applyZoom()
@@ -557,12 +577,30 @@ class MainActivity : ComponentActivity(), Net.Listener {
         vibrate(if (weapon == Weapon.SNIPER) 60L else 25L)
         hud.kick(weapon.kick)
 
+        // A body under the crosshair is a hit, unless the other player is knocked out right now.
         val zone = aim.current(AIM_FRESH_MS)
-        if (zone != PoseAim.Zone.NONE) {
+        if (zone != PoseAim.Zone.NONE && now >= enemyDownUntil) {
+            // If their phone never told us they got back up, assume they have.
+            if (enemyHealth <= 0) {
+                enemyHealth = MAX_HEALTH
+                hud.enemyHealth = MAX_HEALTH
+            }
             val head = zone == PoseAim.Zone.HEAD
+            val damage = if (head) weapon.headDamage else weapon.bodyDamage
+            enemyHealth = max(0, enemyHealth - damage)
             hud.showHit(head)
+            hud.showEnemyHealth(enemyHealth)
             sfx.ding()
-            if (net.connected) net.send("HIT:" + (if (head) weapon.headDamage else weapon.bodyDamage))
+            if (net.connected) {
+                net.send("HIT:$damage")
+            } else if (enemyHealth == 0) {
+                // Practice: nobody to report back, so count the knock-out here.
+                kills++
+                hud.showKill()
+                enemyDownUntil = now + PRACTICE_RESPAWN_MS
+                handler.removeCallbacks(practiceRespawn)
+                handler.postDelayed(practiceRespawn, PRACTICE_RESPAWN_MS)
+            }
         }
 
         if (ammo[weapon.ordinal] == 0) reload()
@@ -594,6 +632,8 @@ class MainActivity : ComponentActivity(), Net.Listener {
             stunnedUntil = SystemClock.elapsedRealtime() + STUN_MS
             triggerUp()
         }
+        // Tell the shooter how much health is left, for the bar that pops up on their screen.
+        net.send("HP:$health")
         pushHud()
     }
 
@@ -674,8 +714,18 @@ class MainActivity : ComponentActivity(), Net.Listener {
                 val damage = msg.substring(4).toIntOrNull() ?: return
                 takeHit(damage)
             }
+            msg.startsWith("HP:") -> {
+                val value = msg.substring(3).toIntOrNull() ?: return
+                enemyHealth = value.coerceIn(0, MAX_HEALTH)
+                hud.enemyHealth = enemyHealth
+                if (enemyHealth == MAX_HEALTH) enemyDownUntil = 0L
+            }
             msg == "KILL" -> {
                 kills++
+                enemyHealth = 0
+                enemyDownUntil = SystemClock.elapsedRealtime() + RESPAWN_MS + 500L
+                hud.showEnemyHealth(0)
+                hud.showKill()
                 pushHud()
             }
         }
@@ -684,6 +734,9 @@ class MainActivity : ComponentActivity(), Net.Listener {
     companion object {
         const val MAX_HEALTH = 100
         const val RESPAWN_MS = 5000L
+
+        /** In practice mode the pretend opponent is back this soon after being knocked out. */
+        const val PRACTICE_RESPAWN_MS = 1500L
 
         /** After taking a hit you can't shoot for this long. */
         const val STUN_MS = 3000L

@@ -5,6 +5,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
@@ -13,6 +15,7 @@ import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
@@ -43,6 +46,9 @@ class HudView(context: Context) : View(context) {
     var stunnedUntil = 0L
     var footer = ""
 
+    /** The other player's health, as far as this phone knows. */
+    var enemyHealth = 100
+
     /** Asked every frame: what is under the crosshair? */
     var aimZone: () -> PoseAim.Zone = { PoseAim.Zone.NONE }
 
@@ -54,9 +60,13 @@ class HudView(context: Context) : View(context) {
     private var flashSpin = 0f
     private var switchAt = -10000L
     private var dip = 0f
+    private var enemyShownAt = -10000L
+    private var enemyFrom = 100
+    private var killAt = -10000L
 
     private val d = resources.displayMetrics.density
-    private val gun = GunRenderer(d)
+    private val gun = GunSprites(context, d)
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
 
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -79,6 +89,20 @@ class HudView(context: Context) : View(context) {
 
     fun flashDamage() {
         damageAt = SystemClock.elapsedRealtime()
+    }
+
+    /** A shot landed: pop the other player's health bar up for a moment, draining to [value]. */
+    fun showEnemyHealth(value: Int) {
+        val now = SystemClock.elapsedRealtime()
+        // Drain from the last value this phone knew down to the new one.
+        enemyFrom = max(enemyHealth, value)
+        enemyHealth = value
+        enemyShownAt = now
+    }
+
+    /** You knocked the other player out. */
+    fun showKill() {
+        killAt = SystemClock.elapsedRealtime()
     }
 
     /** A shot was fired: kick the gun and flash the muzzle. */
@@ -142,6 +166,8 @@ class HudView(context: Context) : View(context) {
             c.drawText("HEADSHOT", cx, cy - 48f * d, text)
         }
 
+        drawEnemyBar(c, cx, cy, now)
+
         // Locked out after taking a hit
         if (stunned) {
             val secs = ceil((stunnedUntil - now) / 1000.0).toInt()
@@ -181,16 +207,28 @@ class HudView(context: Context) : View(context) {
 
         // A slow sway so the gun doesn't look glued to the glass.
         val t = (now % 100000L) / 1000f
-        val swayX = 0.004f * sin(t * 1.3f)
-        val swayY = 0.003f * sin(t * 2.1f)
+        val swayX = 4f * d * sin(t * 1.3f)
+        val swayY = 3f * d * sin(t * 2.1f)
 
         gun.draw(c, w, h, weapon.ordinal, kick, min(1f, dip + switchDrop), swayX, swayY)
 
         // Muzzle flash
         if (kickAge >= 0f && kickAge < 60f) {
-            val r = 0.055f * gun.muzzleScale * (0.7f + 0.5f * kickAmount)
+            // Flash size in metres at the muzzle: the pistol's is small, the sniper's is big.
+            val metres = when (weapon) {
+                Weapon.PISTOL -> 0.034f
+                Weapon.RIFLE -> 0.065f
+                Weapon.SNIPER -> 0.090f
+            }
+            val r = max(metres * gun.muzzleScale, 12f * d)
             val mx = gun.muzzleX
             val my = gun.muzzleY
+            glow.shader = RadialGradient(
+                mx, my, r * 2.4f,
+                Color.argb(150, 255, 200, 90), Color.argb(0, 255, 200, 90),
+                Shader.TileMode.CLAMP
+            )
+            c.drawCircle(mx, my, r * 2.4f, glow)
             path.rewind()
             for (i in 0 until 16) {
                 val angle = flashSpin + i * (PI.toFloat() / 8f)
@@ -205,6 +243,50 @@ class HudView(context: Context) : View(context) {
             fill.color = Color.argb(240, 255, 245, 200)
             c.drawCircle(mx, my, r * 0.38f, fill)
         }
+    }
+
+    /** The other player's health, shown above the crosshair for a moment after you hit them. */
+    private fun drawEnemyBar(c: Canvas, cx: Float, cy: Float, now: Long) {
+        val age = now - enemyShownAt
+        if (age in 0L until ENEMY_BAR_MS) {
+            // Fade out over the last quarter second
+            val fade = if (age > ENEMY_BAR_MS - 250L) (ENEMY_BAR_MS - age) / 250f else 1f
+            // Drain from the old value to the new one over the first 200 ms
+            val k = min(1f, age / 200f)
+            val shown = enemyFrom + (enemyHealth - enemyFrom) * k
+            val ratio = if (maxHealth > 0) (shown / maxHealth).coerceIn(0f, 1f) else 0f
+
+            val bw = 140f * d
+            val bh = 10f * d
+            val left = cx - bw / 2f
+            val top = cy - 92f * d
+            fill.color = Color.argb((170 * fade).toInt(), 0, 0, 0)
+            c.drawRoundRect(left - 3f * d, top - 3f * d, left + bw + 3f * d, top + bh + 3f * d, 7f * d, 7f * d, fill)
+            fill.color = Color.argb((110 * fade).toInt(), 255, 255, 255)
+            c.drawRoundRect(left, top, left + bw, top + bh, 5f * d, 5f * d, fill)
+            if (ratio > 0f) {
+                val base = when {
+                    ratio > 0.5f -> GREEN
+                    ratio > 0.25f -> AMBER
+                    else -> RED
+                }
+                fill.color = Color.argb((255 * fade).toInt(), Color.red(base), Color.green(base), Color.blue(base))
+                c.drawRoundRect(left, top, left + bw * ratio, top + bh, 5f * d, 5f * d, fill)
+            }
+            text.textAlign = Paint.Align.LEFT
+            text.textSize = 13f * d
+            text.color = Color.argb((255 * fade).toInt(), 255, 255, 255)
+            c.drawText(enemyHealth.toString(), left + bw + 9f * d, top + bh, text)
+        }
+
+        val killAge = now - killAt
+        if (killAge in 0L..1199L) {
+            text.textAlign = Paint.Align.CENTER
+            text.textSize = 24f * d
+            text.color = GOLD
+            c.drawText("ELIMINATED", cx, cy - 112f * d, text)
+        }
+        text.color = Color.WHITE
     }
 
     private fun drawCrosshair(c: Canvas, cx: Float, cy: Float, zone: PoseAim.Zone, stunned: Boolean) {
@@ -367,6 +449,9 @@ class HudView(context: Context) : View(context) {
     companion object {
         /** Side margin in dp: keeps the corners clear of the camera cut-out and rounded edges. */
         const val SIDE = 36f
+
+        /** How long the other player's health bar stays up after a hit. */
+        const val ENEMY_BAR_MS = 900L
 
         private val RED = Color.rgb(255, 59, 48)
         private val GOLD = Color.rgb(255, 200, 0)

@@ -5,3 +5,5 @@ local.properties
 *.apk
 .idea/
 *.iml
+tools/gun-art/out/
+tools/gun-art/render

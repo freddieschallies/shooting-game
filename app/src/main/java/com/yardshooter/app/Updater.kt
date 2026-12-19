@@ -3,6 +3,7 @@ package com.yardshooter.app
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -12,15 +13,23 @@ import java.net.URL
 import kotlin.concurrent.thread
 
 /**
- * Auto-update: when the app opens it asks GitHub for the newest release of its own
- * repo. If that build is newer than this one, it offers to download and install it.
+ * Auto-update: when the app opens or comes back to the front it asks GitHub for the
+ * newest release of its own repo (the repo has to be public). If that build is newer
+ * than this one, it offers to download and install it over the top.
  * Release tags look like v0.1.57, where the last number is the build number.
  */
 object Updater {
 
+    private var lastCheck = 0L
+    private var asking = false
+
     fun check(activity: Activity) {
         val repo = BuildConfig.UPDATE_REPO
-        if (repo.isEmpty()) return
+        if (repo.isEmpty() || asking) return
+        // At most once every ten minutes, so GitHub isn't asked every time the screen comes back.
+        val now = SystemClock.elapsedRealtime()
+        if (lastCheck != 0L && now - lastCheck < 10 * 60 * 1000L) return
+        lastCheck = now
 
         thread {
             try {
@@ -48,11 +57,13 @@ object Updater {
 
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                    asking = true
                     AlertDialog.Builder(activity)
                         .setTitle("Update available")
                         .setMessage("Version ${tag.removePrefix("v")} is ready. Install it now?")
                         .setPositiveButton("Update now") { _, _ -> download(activity, apkUrl) }
                         .setNegativeButton("Later", null)
+                        .setOnDismissListener { asking = false }
                         .show()
                 }
             } catch (e: Exception) {
