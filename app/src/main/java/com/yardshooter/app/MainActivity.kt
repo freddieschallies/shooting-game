@@ -17,6 +17,7 @@ import android.util.Size
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -27,6 +28,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -41,13 +43,15 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * First version: two phones, one gun, a health bar, and hit detection.
+ * Two phones, held sideways. Three guns: pistol, assault rifle, sniper.
  *
  * You aim with the crosshair and fire with the button or either volume key. If the
  * camera sees a human body under the crosshair, it is a hit and the other phone
- * loses health. Practice mode runs without a second phone to try the aiming.
+ * loses health and can't shoot for a few seconds. The sniper has a scope that
+ * zooms the camera in. Practice mode runs without a second phone.
  */
 class MainActivity : ComponentActivity(), Net.Listener {
 
@@ -55,13 +59,20 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private lateinit var hud: HudView
     private lateinit var lobby: LinearLayout
     private lateinit var statusText: TextView
-    private lateinit var fireBtn: Button
-    private lateinit var reloadBtn: Button
+    private lateinit var weaponBar: LinearLayout
+    private lateinit var fireBtn: TextView
+    private lateinit var reloadBtn: TextView
+    private lateinit var scopeBtn: TextView
+    private lateinit var zoomInBtn: TextView
+    private lateinit var zoomOutBtn: TextView
+    private val chips = ArrayList<TextView>()
 
     private lateinit var net: Net
     private lateinit var aim: PoseAim
     private lateinit var sfx: Sfx
     private lateinit var analysisExecutor: ExecutorService
+    private var camera: Camera? = null
+    private var cameraStarted = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val vibrator: Vibrator? by lazy { getSystemService(Vibrator::class.java) }
@@ -69,12 +80,43 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private var inGame = false
     private var alive = true
     private var reloading = false
+    private var scoped = false
+    private var triggerHeld = false
+    private var weapon = Weapon.PISTOL
+    private val ammo = IntArray(Weapon.values().size)
     private var health = MAX_HEALTH
-    private var ammo = MAG_SIZE
     private var kills = 0
     private var deaths = 0
     private var lastShot = 0L
-    private var cameraStarted = false
+
+    /** Can't fire before this: set briefly when you swap guns. */
+    private var readyAt = 0L
+
+    /** Can't fire before this: set when you take a hit. */
+    private var stunnedUntil = 0L
+    private var zoomIndex = DEFAULT_ZOOM_INDEX
+
+    private val reloadDone = Runnable {
+        reloading = false
+        ammo[weapon.ordinal] = weapon.magSize
+        pushHud()
+    }
+
+    private val respawn = Runnable {
+        alive = true
+        health = MAX_HEALTH
+        refillAll()
+        pushHud()
+    }
+
+    /** Keeps the rifle firing while the trigger is held. */
+    private val autoFire = object : Runnable {
+        override fun run() {
+            if (!triggerHeld || !inGame || !weapon.auto) return
+            fire()
+            handler.postDelayed(this, weapon.intervalMs)
+        }
+    }
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -114,6 +156,11 @@ class MainActivity : ComponentActivity(), Net.Listener {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onPause() {
+        super.onPause()
+        triggerUp()
+    }
+
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         net.stop()
@@ -137,48 +184,77 @@ class MainActivity : ComponentActivity(), Net.Listener {
         hud.aimZone = { aim.current(AIM_FRESH_MS) }
         root.addView(hud, matchParent())
 
-        fireBtn = Button(this).apply {
-            text = "FIRE"
-            setTextColor(Color.WHITE)
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(210, 255, 59, 48))
-                setStroke(dp(3), Color.WHITE)
-            }
+        val side = HudView.SIDE.toInt()
+
+        // Weapon picker, top centre
+        weaponBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
-            setOnTouchListener { _, event ->
-                // Fire on touch-down, not on release, so the shot goes when you press.
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) fire()
-                true
-            }
         }
-        root.addView(fireBtn, FrameLayout.LayoutParams(dp(112), dp(112), Gravity.BOTTOM or Gravity.END).apply {
-            setMargins(0, 0, dp(22), dp(100))
+        for (w in Weapon.values()) {
+            val chip = TextView(this).apply {
+                text = w.label
+                gravity = Gravity.CENTER
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setOnClickListener { selectWeapon(w) }
+            }
+            chips += chip
+            weaponBar.addView(chip, LinearLayout.LayoutParams(dp(96), dp(38)).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            })
+        }
+        root.addView(weaponBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply { topMargin = dp(14) })
+
+        // Fire, bottom right. Fires on touch-down and keeps firing the rifle while held.
+        fireBtn = roundButton("FIRE", 18f, Color.argb(210, 255, 59, 48), 3)
+        fireBtn.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> triggerDown()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> triggerUp()
+            }
+            true
+        }
+        root.addView(fireBtn, FrameLayout.LayoutParams(dp(100), dp(100), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(44), dp(28))
         })
 
-        reloadBtn = Button(this).apply {
-            text = "RELOAD"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(170, 40, 40, 40))
-                setStroke(dp(2), Color.WHITE)
-            }
-            visibility = View.GONE
-            setOnClickListener { reload() }
-        }
-        root.addView(reloadBtn, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.BOTTOM or Gravity.START).apply {
-            setMargins(dp(22), 0, 0, dp(114))
+        // Reload, bottom left
+        reloadBtn = roundButton("RELOAD", 11f, BUTTON_GREY, 2)
+        reloadBtn.setOnClickListener { reload() }
+        root.addView(reloadBtn, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(side), 0, 0, dp(20))
         })
 
+        // Scope, above reload. Sniper only.
+        scopeBtn = roundButton("SCOPE", 11f, BUTTON_GREY, 2)
+        scopeBtn.setOnClickListener { setScoped(!scoped) }
+        root.addView(scopeBtn, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(side), 0, 0, dp(100))
+        })
+
+        // Zoom out and in, beside the scope button. Only while scoped.
+        zoomOutBtn = roundButton("−", 24f, BUTTON_GREY, 2)
+        zoomOutBtn.setOnClickListener { changeZoom(-1) }
+        root.addView(zoomOutBtn, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(side + 84), 0, 0, dp(108))
+        })
+        zoomInBtn = roundButton("+", 24f, BUTTON_GREY, 2)
+        zoomInBtn.setOnClickListener { changeZoom(1) }
+        root.addView(zoomInBtn, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(side + 146), 0, 0, dp(108))
+        })
+
+        // Start screen
         lobby = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(24), dp(24), dp(20))
+            setPadding(dp(22), dp(14), dp(22), dp(12))
             background = GradientDrawable().apply {
                 setColor(Color.argb(215, 0, 0, 0))
                 cornerRadius = dp(18).toFloat()
@@ -188,7 +264,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
         lobby.addView(TextView(this).apply {
             text = "YARD SHOOTER"
             setTextColor(Color.WHITE)
-            textSize = 26f
+            textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
         }, lobbyRow(0))
@@ -196,10 +272,10 @@ class MainActivity : ComponentActivity(), Net.Listener {
         statusText = TextView(this).apply {
             text = "One phone hosts, the other joins."
             setTextColor(Color.rgb(210, 210, 210))
-            textSize = 15f
+            textSize = 14f
             gravity = Gravity.CENTER
         }
-        lobby.addView(statusText, lobbyRow(10))
+        lobby.addView(statusText, lobbyRow(4))
 
         lobby.addView(Button(this).apply {
             text = "Host game"
@@ -207,7 +283,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
                 statusText.text = "Starting…"
                 net.host()
             }
-        }, lobbyRow(18))
+        }, lobbyRow(8))
 
         lobby.addView(Button(this).apply {
             text = "Join game"
@@ -215,7 +291,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
                 statusText.text = "Starting…"
                 net.join()
             }
-        }, lobbyRow(6))
+        }, lobbyRow(2))
 
         lobby.addView(Button(this).apply {
             text = "Practice on my own"
@@ -223,18 +299,39 @@ class MainActivity : ComponentActivity(), Net.Listener {
                 net.stop()
                 startGame("Practice: no opponent")
             }
-        }, lobbyRow(6))
+        }, lobbyRow(2))
 
         lobby.addView(TextView(this).apply {
             text = "Version " + BuildConfig.VERSION_NAME
             setTextColor(Color.rgb(140, 140, 140))
-            textSize = 12f
+            textSize = 11f
             gravity = Gravity.CENTER
-        }, lobbyRow(12))
+        }, lobbyRow(6))
 
-        root.addView(lobby, FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        root.addView(lobby, FrameLayout.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         setContentView(root)
+        refreshControls()
+    }
+
+    /** A round, see-through button with a white rim. */
+    private fun roundButton(label: String, sizeSp: Float, fillColor: Int, rimDp: Int): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            textSize = sizeSp
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            isClickable = true
+            background = circle(fillColor, rimDp)
+            visibility = View.GONE
+        }
+    }
+
+    private fun circle(fillColor: Int, rimDp: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fillColor)
+        setStroke(dp(rimDp), Color.WHITE)
     }
 
     private fun matchParent() = FrameLayout.LayoutParams(
@@ -253,6 +350,29 @@ class MainActivity : ComponentActivity(), Net.Listener {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    /** Shows the buttons that make sense right now and highlights the gun in hand. */
+    private fun refreshControls() {
+        val game = if (inGame) View.VISIBLE else View.GONE
+        weaponBar.visibility = game
+        fireBtn.visibility = game
+        reloadBtn.visibility = game
+        scopeBtn.visibility = if (inGame && weapon == Weapon.SNIPER) View.VISIBLE else View.GONE
+        val zoomButtons = if (inGame && scoped) View.VISIBLE else View.GONE
+        zoomInBtn.visibility = zoomButtons
+        zoomOutBtn.visibility = zoomButtons
+        scopeBtn.background = circle(if (scoped) Color.argb(220, 255, 159, 10) else BUTTON_GREY, 2)
+
+        for ((i, chip) in chips.withIndex()) {
+            val selected = i == weapon.ordinal
+            chip.setTextColor(if (selected) Color.BLACK else Color.WHITE)
+            chip.background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(if (selected) Color.argb(235, 255, 255, 255) else Color.argb(120, 0, 0, 0))
+                setStroke(dp(1), Color.argb(if (selected) 255 else 90, 255, 255, 255))
+            }
+        }
     }
 
     // ---------------------------------------------------------------- camera
@@ -300,13 +420,15 @@ class MainActivity : ComponentActivity(), Net.Listener {
                     .build()
                 val analysis = ImageAnalysis.Builder()
                     .setResolutionSelector(selector)
+                    // The screen is locked sideways, so tell the detector which way is up.
+                    .setTargetRotation(Surface.ROTATION_90)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
                 analysis.setAnalyzer(analysisExecutor, aim)
 
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
             } catch (e: Exception) {
                 cameraStarted = false
                 statusText.text = "Camera didn't start: ${e.message}"
@@ -314,69 +436,150 @@ class MainActivity : ComponentActivity(), Net.Listener {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    /** The scope zooms the real camera, so the body detector sees further too. */
+    private fun applyZoom() {
+        val cam = camera
+        val maxZoom = cam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
+        val target = if (scoped) max(1f, min(ZOOM_LEVELS[zoomIndex], maxZoom)) else 1f
+        try {
+            cam?.cameraControl?.setZoomRatio(target)
+        } catch (e: Exception) {
+        }
+        hud.zoom = target
+    }
+
+    private fun setScoped(on: Boolean) {
+        val want = on && inGame && alive && !reloading && weapon == Weapon.SNIPER
+        if (want == scoped) return
+        scoped = want
+        applyZoom()
+        pushHud()
+        refreshControls()
+    }
+
+    private fun changeZoom(step: Int) {
+        if (!scoped) return
+        val maxZoom = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
+        val next = zoomIndex + step
+        if (next < 0 || next >= ZOOM_LEVELS.size) return
+        // Don't step up to a level the camera can't reach.
+        if (step > 0 && ZOOM_LEVELS[zoomIndex] >= maxZoom) return
+        zoomIndex = next
+        applyZoom()
+    }
+
     // ------------------------------------------------------------------ game
+
+    private fun refillAll() {
+        for (w in Weapon.values()) ammo[w.ordinal] = w.magSize
+        reloading = false
+    }
 
     private fun startGame(footer: String) {
         handler.removeCallbacksAndMessages(null)
         inGame = true
         alive = true
-        reloading = false
+        triggerHeld = false
+        scoped = false
+        weapon = Weapon.PISTOL
         health = MAX_HEALTH
-        ammo = MAG_SIZE
         kills = 0
         deaths = 0
+        stunnedUntil = 0L
+        readyAt = 0L
+        zoomIndex = DEFAULT_ZOOM_INDEX
+        refillAll()
+        applyZoom()
         hud.footer = footer
+        hud.weaponSwitched()
         lobby.visibility = View.GONE
-        fireBtn.visibility = View.VISIBLE
-        reloadBtn.visibility = View.VISIBLE
         pushHud()
+        refreshControls()
     }
 
     private fun leaveGame(message: String) {
         handler.removeCallbacksAndMessages(null)
         net.stop()
         inGame = false
-        fireBtn.visibility = View.GONE
-        reloadBtn.visibility = View.GONE
+        triggerHeld = false
+        scoped = false
+        applyZoom()
         lobby.visibility = View.VISIBLE
         statusText.text = message
         pushHud()
+        refreshControls()
+    }
+
+    private fun selectWeapon(next: Weapon) {
+        if (!inGame || !alive || next == weapon) return
+        handler.removeCallbacks(reloadDone)
+        reloading = false
+        triggerUp()
+        if (scoped) {
+            scoped = false
+            applyZoom()
+        }
+        weapon = next
+        readyAt = SystemClock.elapsedRealtime() + SWAP_MS
+        hud.weaponSwitched()
+        pushHud()
+        refreshControls()
+    }
+
+    private fun triggerDown() {
+        if (triggerHeld) return
+        triggerHeld = true
+        fire()
+        if (weapon.auto) {
+            handler.removeCallbacks(autoFire)
+            handler.postDelayed(autoFire, weapon.intervalMs)
+        }
+    }
+
+    private fun triggerUp() {
+        triggerHeld = false
+        handler.removeCallbacks(autoFire)
     }
 
     private fun fire() {
         if (!inGame || !alive || reloading) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastShot < FIRE_INTERVAL_MS) return
-        if (ammo <= 0) {
+        if (now < stunnedUntil || now < readyAt) return
+        // A little slack so a held trigger doesn't skip a shot when the timer runs a hair early.
+        if (now - lastShot < weapon.intervalMs - 15L) return
+        if (ammo[weapon.ordinal] <= 0) {
             reload()
             return
         }
         lastShot = now
-        ammo--
-        sfx.shot()
-        vibrate(25)
+        ammo[weapon.ordinal]--
+        sfx.shot(weapon)
+        vibrate(if (weapon == Weapon.SNIPER) 60L else 25L)
+        hud.kick(weapon.kick)
 
         val zone = aim.current(AIM_FRESH_MS)
         if (zone != PoseAim.Zone.NONE) {
             val head = zone == PoseAim.Zone.HEAD
             hud.showHit(head)
             sfx.ding()
-            if (net.connected) net.send("HIT:" + (if (head) HEAD_DAMAGE else BODY_DAMAGE))
+            if (net.connected) net.send("HIT:" + (if (head) weapon.headDamage else weapon.bodyDamage))
         }
 
-        if (ammo == 0) reload()
+        if (ammo[weapon.ordinal] == 0) reload()
         pushHud()
     }
 
     private fun reload() {
-        if (!inGame || !alive || reloading || ammo == MAG_SIZE) return
+        if (!inGame || !alive || reloading || ammo[weapon.ordinal] == weapon.magSize) return
+        if (scoped) {
+            scoped = false
+            applyZoom()
+        }
         reloading = true
         pushHud()
-        handler.postDelayed({
-            reloading = false
-            ammo = MAG_SIZE
-            pushHud()
-        }, RELOAD_MS)
+        refreshControls()
+        handler.removeCallbacks(reloadDone)
+        handler.postDelayed(reloadDone, weapon.reloadMs)
     }
 
     private fun takeHit(damage: Int) {
@@ -384,35 +587,46 @@ class MainActivity : ComponentActivity(), Net.Listener {
         health = max(0, health - damage)
         hud.flashDamage()
         vibrate(180)
-        if (health == 0) die()
+        if (health == 0) {
+            die()
+        } else {
+            // Hit: no shooting for a few seconds.
+            stunnedUntil = SystemClock.elapsedRealtime() + STUN_MS
+            triggerUp()
+        }
         pushHud()
     }
 
     private fun die() {
         alive = false
         reloading = false
+        stunnedUntil = 0L
         deaths++
         net.send("KILL")
-        handler.removeCallbacksAndMessages(null)
+        triggerUp()
+        handler.removeCallbacks(reloadDone)
+        handler.removeCallbacks(respawn)
+        if (scoped) {
+            scoped = false
+            applyZoom()
+        }
         hud.respawnAt = SystemClock.elapsedRealtime() + RESPAWN_MS
-        handler.postDelayed({
-            alive = true
-            health = MAX_HEALTH
-            ammo = MAG_SIZE
-            pushHud()
-        }, RESPAWN_MS)
+        handler.postDelayed(respawn, RESPAWN_MS)
+        refreshControls()
     }
 
     private fun pushHud() {
         hud.inGame = inGame
         hud.alive = alive
         hud.reloading = reloading
+        hud.scoped = scoped
+        hud.weapon = weapon
         hud.health = health
         hud.maxHealth = MAX_HEALTH
-        hud.ammo = ammo
-        hud.magSize = MAG_SIZE
+        hud.ammo = ammo[weapon.ordinal]
         hud.kills = kills
         hud.deaths = deaths
+        hud.stunnedUntil = stunnedUntil
         hud.invalidate()
     }
 
@@ -426,7 +640,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
     // The volume keys are a second trigger: easier to squeeze than tapping the screen.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (inGame && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
-            if (event == null || event.repeatCount == 0) fire()
+            if (event == null || event.repeatCount == 0) triggerDown()
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -434,6 +648,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (inGame && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            triggerUp()
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -468,14 +683,21 @@ class MainActivity : ComponentActivity(), Net.Listener {
 
     companion object {
         const val MAX_HEALTH = 100
-        const val MAG_SIZE = 12
-        const val BODY_DAMAGE = 25
-        const val HEAD_DAMAGE = 50
-        const val FIRE_INTERVAL_MS = 300L
-        const val RELOAD_MS = 2000L
         const val RESPAWN_MS = 5000L
+
+        /** After taking a hit you can't shoot for this long. */
+        const val STUN_MS = 3000L
+
+        /** Pause before a freshly drawn gun can fire. */
+        const val SWAP_MS = 300L
 
         /** A body-detector result older than this doesn't count as being on target. */
         const val AIM_FRESH_MS = 400L
+
+        /** Sniper scope zoom steps. The camera's own limit caps the top end. */
+        val ZOOM_LEVELS = floatArrayOf(2f, 3f, 4f, 6f, 8f, 10f)
+        const val DEFAULT_ZOOM_INDEX = 2
+
+        private val BUTTON_GREY = Color.argb(170, 40, 40, 40)
     }
 }

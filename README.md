@@ -3,15 +3,25 @@
 A first person shooter you play in the yard through your phone cameras.
 "Yard Shooter" is a working title.
 
-## First version (this one)
+## What's in it
 
-Two phones, one gun, a health bar, and hit detection. Nothing else yet.
+Two phones held sideways, three guns, a health bar, and hit detection.
 
 - **Aim** with the crosshair. It turns red on a body and gold on a head.
 - **Fire** with the red button or either volume key.
 - **A hit** is a human body under the crosshair when you fire. No markers or bibs.
-  Body shot 25, headshot 50, health 100.
-- **12 shots**, then a 2 second reload. Knocked out players are back after 5 seconds.
+- **Three guns**, picked from the bar at the top. Each keeps its own ammo.
+
+  | Gun | Shots | Body | Head | Fires |
+  |---|---|---|---|---|
+  | Pistol | 12 | 25 | 50 | one per press |
+  | Rifle | 30 | 12 | 24 | keeps firing while held |
+  | Sniper | 5 | 75 | 100 | one slow shot at a time |
+
+- **Sniper scope**: the SCOPE button zooms the real camera in. Plus and minus step the zoom
+  through 2x, 3x, 4x, 6x, 8x and 10x, up to whatever the phone's camera allows.
+- **Take a hit** and you can't shoot for 3 seconds. You can still be hit during that time.
+- **Health 100.** Knocked out players are back after 5 seconds with full ammo.
 - **Host / Join** links two phones directly (Bluetooth and Wi-Fi Direct). No router or internet needed.
 - **Practice on my own** runs without a second phone, to try the aiming.
 
@@ -28,7 +38,6 @@ Two phones, one gun, a health bar, and hit detection. Nothing else yet.
 1. Shared map: every phone tracks its own position (ARCore), all starting from the same spot.
    That gives "who did I hit" for up to six players.
 2. Hovering pickups: weapons and ammo floating at spots in the yard that you walk up to.
-3. More weapons.
 
 ## How it ships
 
@@ -41,6 +50,8 @@ latest GitHub release. The app checks that release when it opens and offers "Upd
 - `MainActivity.kt` — screen, camera, game rules
 - `PoseAim.kt` — is there a body under the crosshair?
 - `Net.kt` — phone-to-phone link
-- `HudView.kt` — crosshair, health, ammo, score
+- `HudView.kt` — crosshair, sniper scope, health, ammo, score
+- `GunRenderer.kt` — draws the gun in your hand
+- `Weapon.kt` — the three guns and their numbers
 - `Updater.kt` — auto-update from GitHub releases
 - `Sfx.kt` — sounds

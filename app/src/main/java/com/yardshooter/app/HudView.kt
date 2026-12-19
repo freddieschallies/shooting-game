@@ -4,24 +4,43 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
+import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.random.Random
 
-/** Everything drawn over the camera picture: crosshair, health, ammo, score. */
+/**
+ * Everything drawn over the camera picture, laid out for a phone held sideways:
+ * the gun, crosshair or sniper scope, health, score and ammo.
+ *
+ * The buttons (fire, reload, scope, zoom, weapon picker) are real views that sit
+ * on top of this one; MainActivity owns those.
+ */
 class HudView(context: Context) : View(context) {
 
     var inGame = false
     var alive = true
     var reloading = false
+    var scoped = false
+    var weapon = Weapon.PISTOL
     var health = 100
     var maxHealth = 100
     var ammo = 0
-    var magSize = 0
     var kills = 0
     var deaths = 0
+    var zoom = 1f
     var respawnAt = 0L
+
+    /** After taking a hit you can't shoot until this time. */
+    var stunnedUntil = 0L
     var footer = ""
 
     /** Asked every frame: what is under the crosshair? */
@@ -30,8 +49,15 @@ class HudView(context: Context) : View(context) {
     private var hitAt = -10000L
     private var hitHead = false
     private var damageAt = -10000L
+    private var kickAt = -10000L
+    private var kickAmount = 0f
+    private var flashSpin = 0f
+    private var switchAt = -10000L
+    private var dip = 0f
 
     private val d = resources.displayMetrics.density
+    private val gun = GunRenderer(d)
+    private val path = Path()
 
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -55,6 +81,18 @@ class HudView(context: Context) : View(context) {
         damageAt = SystemClock.elapsedRealtime()
     }
 
+    /** A shot was fired: kick the gun and flash the muzzle. */
+    fun kick(amount: Float) {
+        kickAt = SystemClock.elapsedRealtime()
+        kickAmount = amount
+        flashSpin = Random.nextFloat() * 6.28f
+    }
+
+    /** The weapon changed: bring the new gun up from below. */
+    fun weaponSwitched() {
+        switchAt = SystemClock.elapsedRealtime()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (inGame) drawGame(canvas)
@@ -68,6 +106,15 @@ class HudView(context: Context) : View(context) {
         val h = height.toFloat()
         val cx = w / 2f
         val cy = h / 2f
+        val stunned = alive && now < stunnedUntil
+        val zone = if (alive) aimZone() else PoseAim.Zone.NONE
+
+        if (scoped) {
+            drawScope(c, w, h, zone)
+        } else {
+            if (alive) drawGun(c, w, h, now, stunned)
+            drawCrosshair(c, cx, cy, zone, stunned)
+        }
 
         // Red flash when you take a hit
         val damageAge = now - damageAt
@@ -76,30 +123,12 @@ class HudView(context: Context) : View(context) {
             c.drawRect(0f, 0f, w, h, fill)
         }
 
-        // Crosshair: white normally, red on a body, gold on a head
-        val zone = if (alive) aimZone() else PoseAim.Zone.NONE
-        val crossColor = when (zone) {
-            PoseAim.Zone.HEAD -> Color.rgb(255, 200, 0)
-            PoseAim.Zone.BODY -> Color.rgb(255, 59, 48)
-            else -> Color.WHITE
-        }
-        val gap = 6f * d
-        val arm = 16f * d
-        line.color = Color.argb(160, 0, 0, 0)
-        line.strokeWidth = 5f * d
-        drawCross(c, cx, cy, gap, arm)
-        line.color = crossColor
-        line.strokeWidth = 2.5f * d
-        drawCross(c, cx, cy, gap, arm)
-        fill.color = crossColor
-        c.drawCircle(cx, cy, 1.8f * d, fill)
-
         // Hit marker
         val hitAge = now - hitAt
         if (hitAge in 0L..249L) {
             val s = 10f * d
             val o = 9f * d
-            line.color = if (hitHead) Color.rgb(255, 200, 0) else Color.WHITE
+            line.color = if (hitHead) GOLD else Color.WHITE
             line.strokeWidth = 3f * d
             c.drawLine(cx - o - s, cy - o - s, cx - o, cy - o, line)
             c.drawLine(cx + o + s, cy - o - s, cx + o, cy - o, line)
@@ -109,57 +138,99 @@ class HudView(context: Context) : View(context) {
         if (hitHead && hitAge in 0L..699L) {
             text.textAlign = Paint.Align.CENTER
             text.textSize = 20f * d
-            text.color = Color.rgb(255, 200, 0)
+            text.color = GOLD
             c.drawText("HEADSHOT", cx, cy - 48f * d, text)
-            text.color = Color.WHITE
         }
 
-        // Health bar, top left
-        val left = 16f * d
-        val top = 52f * d
-        val barW = 170f * d
-        val barH = 16f * d
-        val ratio = if (maxHealth > 0) health.coerceIn(0, maxHealth) / maxHealth.toFloat() else 0f
-        fill.color = Color.argb(150, 0, 0, 0)
-        c.drawRect(left, top, left + barW, top + barH, fill)
-        fill.color = when {
-            ratio > 0.5f -> Color.rgb(52, 199, 89)
-            ratio > 0.25f -> Color.rgb(255, 159, 10)
-            else -> Color.rgb(255, 59, 48)
+        // Locked out after taking a hit
+        if (stunned) {
+            val secs = ceil((stunnedUntil - now) / 1000.0).toInt()
+            text.textAlign = Paint.Align.CENTER
+            text.textSize = 20f * d
+            text.color = RED
+            c.drawText("HIT!  CAN'T SHOOT  $secs", cx, cy + 64f * d, text)
         }
-        c.drawRect(left, top, left + barW * ratio, top + barH, fill)
-        text.textAlign = Paint.Align.LEFT
-        text.textSize = 15f * d
-        c.drawText("HEALTH $health", left, top + barH + 20f * d, text)
 
-        // Score, top right
-        text.textAlign = Paint.Align.RIGHT
-        text.textSize = 15f * d
-        c.drawText("KILLS $kills", w - 16f * d, top + 12f * d, text)
-        c.drawText("DEATHS $deaths", w - 16f * d, top + 34f * d, text)
-
-        // Ammo, bottom centre
-        text.textAlign = Paint.Align.CENTER
-        text.textSize = 24f * d
-        val ammoText = if (reloading) "RELOADING" else "$ammo / $magSize"
-        c.drawText(ammoText, cx, h - 70f * d, text)
-
-        if (footer.isNotEmpty()) {
-            text.textSize = 13f * d
-            c.drawText(footer, cx, h - 44f * d, text)
-        }
+        drawPanels(c, w, h, cx)
 
         // Knocked out
         if (!alive) {
             fill.color = Color.argb(170, 0, 0, 0)
             c.drawRect(0f, 0f, w, h, fill)
             val secs = ceil((respawnAt - now).coerceAtLeast(0L) / 1000.0).toInt()
+            text.color = Color.WHITE
             text.textAlign = Paint.Align.CENTER
             text.textSize = 36f * d
-            c.drawText("YOU'RE OUT", cx, cy - 10f * d, text)
+            c.drawText("YOU'RE OUT", cx, cy - 6f * d, text)
             text.textSize = 18f * d
-            c.drawText("Back in $secs", cx, cy + 24f * d, text)
+            c.drawText("Back in $secs", cx, cy + 26f * d, text)
         }
+    }
+
+    private fun drawGun(c: Canvas, w: Float, h: Float, now: Long, stunned: Boolean) {
+        val kickAge = (now - kickAt).toFloat()
+        val kick = if (kickAge >= 0f && kickAge < 600f) kickAmount * exp(-kickAge / 80f) else 0f
+
+        // The gun dips while reloading and drops further while you're locked out.
+        val dipTarget = if (stunned) 0.55f else if (reloading) 0.40f else 0f
+        dip += (dipTarget - dip) * 0.18f
+
+        // A fresh weapon comes up from below the screen.
+        val s = (now - switchAt) / 240f
+        val switchDrop = if (s >= 0f && s < 1f) (1f - s) * (1f - s) else 0f
+
+        // A slow sway so the gun doesn't look glued to the glass.
+        val t = (now % 100000L) / 1000f
+        val swayX = 0.004f * sin(t * 1.3f)
+        val swayY = 0.003f * sin(t * 2.1f)
+
+        gun.draw(c, w, h, weapon.ordinal, kick, min(1f, dip + switchDrop), swayX, swayY)
+
+        // Muzzle flash
+        if (kickAge >= 0f && kickAge < 60f) {
+            val r = 0.055f * gun.muzzleScale * (0.7f + 0.5f * kickAmount)
+            val mx = gun.muzzleX
+            val my = gun.muzzleY
+            path.rewind()
+            for (i in 0 until 16) {
+                val angle = flashSpin + i * (PI.toFloat() / 8f)
+                val rr = if (i % 2 == 0) r else r * 0.42f
+                val x = mx + cos(angle) * rr
+                val y = my + sin(angle) * rr
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            path.close()
+            fill.color = Color.argb(230, 255, 170, 40)
+            c.drawPath(path, fill)
+            fill.color = Color.argb(240, 255, 245, 200)
+            c.drawCircle(mx, my, r * 0.38f, fill)
+        }
+    }
+
+    private fun drawCrosshair(c: Canvas, cx: Float, cy: Float, zone: PoseAim.Zone, stunned: Boolean) {
+        // White normally, red on a body, gold on a head, grey when you can't shoot
+        val color = when {
+            stunned -> Color.rgb(150, 150, 150)
+            zone == PoseAim.Zone.HEAD -> GOLD
+            zone == PoseAim.Zone.BODY -> RED
+            else -> Color.WHITE
+        }
+        // The rifle's crosshair is a bit wider, the sniper's is loose until you scope in.
+        val gap = when (weapon) {
+            Weapon.PISTOL -> 6f * d
+            Weapon.RIFLE -> 9f * d
+            Weapon.SNIPER -> 14f * d
+        }
+        val arm = if (weapon == Weapon.SNIPER) 8f * d else 16f * d
+
+        line.color = Color.argb(160, 0, 0, 0)
+        line.strokeWidth = 5f * d
+        drawCross(c, cx, cy, gap, arm)
+        line.color = color
+        line.strokeWidth = 2.5f * d
+        drawCross(c, cx, cy, gap, arm)
+        fill.color = color
+        c.drawCircle(cx, cy, 1.8f * d, fill)
     }
 
     private fun drawCross(c: Canvas, cx: Float, cy: Float, gap: Float, arm: Float) {
@@ -167,5 +238,139 @@ class HudView(context: Context) : View(context) {
         c.drawLine(cx + gap, cy, cx + gap + arm, cy, line)
         c.drawLine(cx, cy - gap - arm, cx, cy - gap, line)
         c.drawLine(cx, cy + gap, cx, cy + gap + arm, line)
+    }
+
+    private fun drawScope(c: Canvas, w: Float, h: Float, zone: PoseAim.Zone) {
+        val cx = w / 2f
+        val cy = h / 2f
+        val r = h * 0.44f
+
+        // Black everywhere except a round window
+        path.rewind()
+        path.fillType = Path.FillType.EVEN_ODD
+        path.addRect(0f, 0f, w, h, Path.Direction.CW)
+        path.addCircle(cx, cy, r, Path.Direction.CW)
+        fill.color = Color.BLACK
+        c.drawPath(path, fill)
+        path.rewind()
+        path.fillType = Path.FillType.WINDING
+
+        line.color = Color.rgb(40, 40, 40)
+        line.strokeWidth = 3f * d
+        c.drawCircle(cx, cy, r, line)
+
+        // Fine cross-hairs with a gap in the middle
+        val gap = 10f * d
+        line.color = Color.BLACK
+        line.strokeWidth = 1.2f * d
+        c.drawLine(cx - r, cy, cx - gap, cy, line)
+        c.drawLine(cx + gap, cy, cx + r, cy, line)
+        c.drawLine(cx, cy - r, cx, cy - gap, line)
+        c.drawLine(cx, cy + gap, cx, cy + r, line)
+
+        // Thick posts at the left, right and bottom
+        line.strokeWidth = 4f * d
+        line.strokeCap = Paint.Cap.BUTT
+        c.drawLine(cx - r, cy, cx - r * 0.42f, cy, line)
+        c.drawLine(cx + r * 0.42f, cy, cx + r, cy, line)
+        c.drawLine(cx, cy + r * 0.42f, cx, cy + r, line)
+        line.strokeCap = Paint.Cap.ROUND
+
+        // Centre dot: red on a body, gold on a head
+        fill.color = when (zone) {
+            PoseAim.Zone.HEAD -> GOLD
+            PoseAim.Zone.BODY -> RED
+            else -> Color.BLACK
+        }
+        c.drawCircle(cx, cy, if (zone == PoseAim.Zone.NONE) 1.6f * d else 3.2f * d, fill)
+
+        // Zoom level, above the zoom buttons
+        val zoomText = if (zoom % 1f == 0f) zoom.toInt().toString() else String.format(Locale.US, "%.1f", zoom)
+        text.color = Color.WHITE
+        text.textAlign = Paint.Align.LEFT
+        text.textSize = 15f * d
+        c.drawText("ZOOM ${zoomText}x", SIDE * d + 84f * d, h - 176f * d, text)
+    }
+
+    private fun drawPanels(c: Canvas, w: Float, h: Float, cx: Float) {
+        val m = SIDE * d
+        val top = 16f * d
+        val panel = Color.argb(130, 0, 0, 0)
+
+        // Health, top left
+        fill.color = panel
+        c.drawRoundRect(m, top, m + 196f * d, top + 40f * d, 12f * d, 12f * d, fill)
+        val ratio = if (maxHealth > 0) health.coerceIn(0, maxHealth) / maxHealth.toFloat() else 0f
+        val healthColor = when {
+            ratio > 0.5f -> GREEN
+            ratio > 0.25f -> AMBER
+            else -> RED
+        }
+        line.color = healthColor
+        line.strokeWidth = 3f * d
+        c.drawLine(m + 14f * d, top + 20f * d, m + 26f * d, top + 20f * d, line)
+        c.drawLine(m + 20f * d, top + 14f * d, m + 20f * d, top + 26f * d, line)
+        val barL = m + 38f * d
+        val barW = 110f * d
+        fill.color = Color.argb(90, 255, 255, 255)
+        c.drawRoundRect(barL, top + 15f * d, barL + barW, top + 25f * d, 5f * d, 5f * d, fill)
+        if (ratio > 0f) {
+            fill.color = healthColor
+            c.drawRoundRect(barL, top + 15f * d, barL + barW * ratio, top + 25f * d, 5f * d, 5f * d, fill)
+        }
+        text.color = Color.WHITE
+        text.textAlign = Paint.Align.RIGHT
+        text.textSize = 16f * d
+        c.drawText(health.toString(), m + 186f * d, top + 26f * d, text)
+
+        // Score, top right
+        fill.color = panel
+        c.drawRoundRect(w - m - 176f * d, top, w - m, top + 40f * d, 12f * d, 12f * d, fill)
+        text.textSize = 13f * d
+        text.textAlign = Paint.Align.LEFT
+        c.drawText("KILLS $kills", w - m - 162f * d, top + 25f * d, text)
+        text.textAlign = Paint.Align.RIGHT
+        c.drawText("DEATHS $deaths", w - m - 14f * d, top + 25f * d, text)
+
+        // Who you're playing, under the weapon picker
+        if (footer.isNotEmpty() && !scoped) {
+            text.textAlign = Paint.Align.CENTER
+            text.textSize = 12f * d
+            text.color = Color.argb(210, 255, 255, 255)
+            c.drawText(footer, cx, 72f * d, text)
+        }
+
+        // Ammo, bottom left, beside the reload button
+        val ax = m + 86f * d
+        val base = h - 26f * d
+        text.textAlign = Paint.Align.LEFT
+        text.color = Color.argb(210, 255, 255, 255)
+        text.textSize = 12f * d
+        c.drawText(weapon.label, ax, base - 36f * d, text)
+        if (reloading) {
+            text.color = AMBER
+            text.textSize = 22f * d
+            c.drawText("RELOADING", ax, base, text)
+        } else {
+            text.color = if (ammo <= weapon.magSize / 4) RED else Color.WHITE
+            text.textSize = 34f * d
+            val ammoText = ammo.toString()
+            c.drawText(ammoText, ax, base, text)
+            val used = text.measureText(ammoText)
+            text.color = Color.argb(210, 255, 255, 255)
+            text.textSize = 16f * d
+            c.drawText("/ ${weapon.magSize}", ax + used + 6f * d, base, text)
+        }
+        text.color = Color.WHITE
+    }
+
+    companion object {
+        /** Side margin in dp: keeps the corners clear of the camera cut-out and rounded edges. */
+        const val SIDE = 36f
+
+        private val RED = Color.rgb(255, 59, 48)
+        private val GOLD = Color.rgb(255, 200, 0)
+        private val GREEN = Color.rgb(52, 199, 89)
+        private val AMBER = Color.rgb(255, 159, 10)
     }
 }

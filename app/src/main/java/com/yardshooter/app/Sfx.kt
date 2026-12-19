@@ -12,29 +12,35 @@ import kotlin.random.Random
 class Sfx {
 
     private val rate = 22050
-    private val shotTrack: AudioTrack? = build(makeShot())
+
+    // One shot sound per weapon, in Weapon order: pistol crack, rifle snap, sniper boom.
+    private val shotTracks: List<AudioTrack?> = listOf(
+        build(makeShot(seconds = 0.18, decay = 28.0, thumpHz = 110.0, noise = 0.70, gain = 0.85)),
+        build(makeShot(seconds = 0.12, decay = 42.0, thumpHz = 150.0, noise = 0.80, gain = 0.75)),
+        build(makeShot(seconds = 0.50, decay = 10.0, thumpHz = 60.0, noise = 0.60, gain = 1.00))
+    )
     private val dingTrack: AudioTrack? = build(makeDing())
 
-    fun shot() = play(shotTrack)
+    fun shot(weapon: Weapon) = play(shotTracks[weapon.ordinal])
 
     fun ding() = play(dingTrack)
 
     fun release() {
         try {
-            shotTrack?.release()
+            shotTracks.forEach { it?.release() }
             dingTrack?.release()
         } catch (e: Exception) {
         }
     }
 
-    private fun makeShot(): ShortArray {
-        val n = (rate * 0.20).toInt()
+    private fun makeShot(seconds: Double, decay: Double, thumpHz: Double, noise: Double, gain: Double): ShortArray {
+        val n = (rate * seconds).toInt()
         val rnd = Random(7)
         return ShortArray(n) { i ->
             val t = i / rate.toDouble()
-            val noise = rnd.nextDouble() * 2.0 - 1.0
-            val thump = sin(2.0 * PI * 90.0 * t)
-            val v = (noise * 0.7 + thump * 0.5) * exp(-t * 26.0) * 0.9
+            val hiss = rnd.nextDouble() * 2.0 - 1.0
+            val thump = sin(2.0 * PI * thumpHz * t)
+            val v = (hiss * noise + thump * 0.5) * exp(-t * decay) * gain
             (v.coerceIn(-1.0, 1.0) * 32767.0).toInt().toShort()
         }
     }
