@@ -2,6 +2,8 @@ package com.yardshooter.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,6 +15,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.text.InputFilter
+import android.text.InputType
 import android.util.Size
 import android.view.Gravity
 import android.view.KeyEvent
@@ -21,7 +25,10 @@ import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -46,27 +53,48 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Two phones, held sideways. Three guns: pistol, assault rifle, sniper.
+ * Up to six phones, held sideways.
  *
- * You aim with the crosshair and fire with the button or either volume key. If the
- * camera sees a human body under the crosshair, it is a hit and the other phone
- * loses health and can't shoot for a few seconds. The sniper has a scope that
- * zooms the camera in. Practice mode runs without a second phone.
+ * One phone hosts a room and the others join. The host picks the kind of match
+ * (free for all or teams), which guns are allowed, and how long it runs. You aim
+ * with the crosshair and fire with the button or a volume key; a human body under
+ * the crosshair is a hit. With three or more players the game tells them apart by
+ * their clothes, from a quick scan of each player before the match. When the clock
+ * runs out, everyone gets the leaderboard.
+ *
+ * How the phones talk: short text messages, "KIND:field:field". Joiners send to
+ * the host and the host passes them on, so every phone sees every message.
  */
 class MainActivity : ComponentActivity(), Net.Listener {
 
+    // Screen
     private lateinit var previewView: PreviewView
     private lateinit var hud: HudView
     private lateinit var lobby: LinearLayout
     private lateinit var statusText: TextView
+    private lateinit var nameField: EditText
+    private lateinit var startColumn: LinearLayout
+    private lateinit var roomColumn: LinearLayout
+    private lateinit var playersColumn: LinearLayout
+    private lateinit var modeBtn: Button
+    private lateinit var gunsBtn: Button
+    private lateinit var lengthBtn: Button
+    private lateinit var teamBtn: Button
+    private lateinit var startBtn: Button
+    private lateinit var playersHint: TextView
+    private val playerRows = ArrayList<TextView>()
+    private lateinit var results: LinearLayout
+    private lateinit var resultsTitle: TextView
+    private lateinit var resultsBody: TextView
     private lateinit var weaponBar: LinearLayout
+    private val chips = ArrayList<TextView>()
     private lateinit var fireBtn: TextView
     private lateinit var reloadBtn: TextView
     private lateinit var scopeBtn: TextView
     private lateinit var zoomInBtn: TextView
     private lateinit var zoomOutBtn: TextView
-    private val chips = ArrayList<TextView>()
 
+    private lateinit var prefs: SharedPreferences
     private lateinit var net: Net
     private lateinit var aim: PoseAim
     private lateinit var sfx: Sfx
@@ -77,6 +105,20 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private val handler = Handler(Looper.getMainLooper())
     private val vibrator: Vibrator? by lazy { getSystemService(Vibrator::class.java) }
 
+    // The room
+    private val players = LinkedHashMap<Int, Player>()
+    private var myId = 0
+    private var inRoom = false
+    private var mode = GameMode.FFA
+    private var weaponSet = WeaponSet.ALL
+    private var matchMinutes = 5
+
+    // Scanning a player's clothes before the match
+    private var scanTarget = -1
+    private val scanSamples = ArrayList<FloatArray>()
+    private var lastScanLook: FloatArray? = null
+
+    // The match
     private var inGame = false
     private var alive = true
     private var reloading = false
@@ -85,8 +127,6 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private var weapon = Weapon.PISTOL
     private val ammo = IntArray(Weapon.values().size)
     private var health = MAX_HEALTH
-    private var kills = 0
-    private var deaths = 0
     private var lastShot = 0L
 
     /** Can't fire before this: set briefly when you swap guns. */
@@ -96,11 +136,14 @@ class MainActivity : ComponentActivity(), Net.Listener {
     private var stunnedUntil = 0L
     private var zoomIndex = DEFAULT_ZOOM_INDEX
 
-    /** The other player's health as far as this phone knows; their phone sends the true value after each hit. */
-    private var enemyHealth = MAX_HEALTH
+    /** Who we last hit, to carry on with when their body is too close to tell by clothes. */
+    private var lastTargetId = -1
+    private var lastTargetAt = 0L
 
-    /** The other player is knocked out until this time, so shots at them don't count. */
-    private var enemyDownUntil = 0L
+    /** Who last hit us and how, for "killed by". */
+    private var lastHitBy = -1
+    private var lastHitWeapon = 0
+    private var lastHitHead = false
 
     private val reloadDone = Runnable {
         reloading = false
@@ -112,14 +155,23 @@ class MainActivity : ComponentActivity(), Net.Listener {
         alive = true
         health = MAX_HEALTH
         refillAll()
-        net.send("HP:$health")
+        me()?.health = health
+        send("HP:$myId:$health")
         pushHud()
     }
 
     /** Practice mode: the pretend opponent gets back up. */
     private val practiceRespawn = Runnable {
-        enemyHealth = MAX_HEALTH
-        hud.enemyHealth = MAX_HEALTH
+        players[PRACTICE_ID]?.let {
+            it.health = MAX_HEALTH
+            it.downUntil = 0L
+        }
+    }
+
+    /** Host: the clock has run out. */
+    private val endMatch = Runnable {
+        send("END")
+        showResults()
     }
 
     /** Keeps the rifle firing while the trigger is held. */
@@ -128,6 +180,20 @@ class MainActivity : ComponentActivity(), Net.Listener {
             if (!triggerHeld || !inGame || !weapon.auto) return
             fire()
             handler.postDelayed(this, weapon.intervalMs)
+        }
+    }
+
+    /** While scanning: collects a look every time the camera has a fresh one. */
+    private val scanTick = object : Runnable {
+        override fun run() {
+            if (scanTarget < 0) return
+            val look = aim.currentLook(250L)
+            if (look != null && look !== lastScanLook) {
+                lastScanLook = look
+                scanSamples.add(look)
+                hud.scanProgress = scanSamples.size / SCAN_SAMPLES.toFloat()
+            }
+            if (scanSamples.size >= SCAN_SAMPLES) finishScan() else handler.postDelayed(this, 120L)
         }
     }
 
@@ -144,6 +210,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        prefs = getSharedPreferences("yard_shooter", Context.MODE_PRIVATE)
         net = Net(this, this)
         aim = PoseAim()
         sfx = Sfx()
@@ -154,7 +221,18 @@ class MainActivity : ComponentActivity(), Net.Listener {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (inGame) leaveGame("Left the game.") else finish()
+                when {
+                    scanTarget >= 0 -> stopScan()
+                    results.visibility == View.VISIBLE -> closeResults()
+                    // The host ending the match ends it for everyone and shows the leaderboard.
+                    inGame && net.isHost && net.connected -> {
+                        handler.removeCallbacks(endMatch)
+                        endMatch.run()
+                    }
+                    inGame -> leaveSession("Left the game.")
+                    inRoom -> leaveSession("Left the room.")
+                    else -> finish()
+                }
             }
         })
 
@@ -162,15 +240,15 @@ class MainActivity : ComponentActivity(), Net.Listener {
         if (missing.isEmpty()) startCamera() else permissionRequest.launch(missing.toTypedArray())
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
-    }
-
     override fun onResume() {
         super.onResume()
         // Look for a newer version whenever the app comes to the front, but never mid-game.
-        if (!inGame) Updater.check(this)
+        if (!inGame && !inRoom) Updater.check(this)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onPause() {
@@ -267,74 +345,193 @@ class MainActivity : ComponentActivity(), Net.Listener {
             setMargins(dp(side + 146), 0, 0, dp(108))
         })
 
-        // Start screen
-        lobby = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(22), dp(14), dp(22), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(215, 0, 0, 0))
-                cornerRadius = dp(18).toFloat()
-            }
-        }
+        buildLobby(root)
+        buildResults(root)
 
-        lobby.addView(TextView(this).apply {
-            text = "YARD SHOOTER"
-            setTextColor(Color.WHITE)
-            textSize = 24f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }, lobbyRow(0))
-
-        statusText = TextView(this).apply {
-            text = "One phone hosts, the other joins."
-            setTextColor(Color.rgb(210, 210, 210))
-            textSize = 14f
-            gravity = Gravity.CENTER
-        }
-        lobby.addView(statusText, lobbyRow(4))
-
-        lobby.addView(Button(this).apply {
-            text = "Host game"
-            setOnClickListener {
-                statusText.text = "Starting…"
-                net.host()
-            }
-        }, lobbyRow(8))
-
-        lobby.addView(Button(this).apply {
-            text = "Join game"
-            setOnClickListener {
-                statusText.text = "Starting…"
-                net.join()
-            }
-        }, lobbyRow(2))
-
-        lobby.addView(Button(this).apply {
-            text = "Practice on my own"
-            setOnClickListener {
-                net.stop()
-                startGame("Practice: no opponent")
-            }
-        }, lobbyRow(2))
-
-        lobby.addView(TextView(this).apply {
-            text = "Version " + BuildConfig.VERSION_NAME
-            setTextColor(Color.rgb(140, 140, 140))
-            textSize = 11f
-            gravity = Gravity.CENTER
-        }, lobbyRow(6))
-
-        root.addView(lobby, FrameLayout.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        // Start with nothing selected, so the keyboard stays away until the name box is tapped.
+        root.isFocusableInTouchMode = true
+        root.requestFocus()
 
         setContentView(root)
         refreshControls()
+        refreshLobby()
+    }
+
+    /** Start screen: your name on the left; then either Host/Join, or the room you're in. */
+    @SuppressLint("SetTextI18n")
+    private fun buildLobby(root: FrameLayout) {
+        lobby = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            background = panelBackground()
+        }
+
+        val leftColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        leftColumn.addView(label("YARD SHOOTER", 23f, Color.WHITE, bold = true), row(0))
+        leftColumn.addView(label("Your name", 12f, Color.rgb(170, 170, 170)), row(10))
+        nameField = EditText(this).apply {
+            setText(prefs.getString(PREF_NAME, "") ?: "")
+            hint = "Type your name"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(130, 130, 130))
+            textSize = 18f
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            filters = arrayOf(InputFilter.LengthFilter(MAX_NAME_LENGTH))
+            // Keep the keyboard from taking over the whole sideways screen.
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        }
+        leftColumn.addView(nameField, row(0))
+        statusText = label("One phone hosts, the others join.", 14f, Color.rgb(210, 210, 210))
+        leftColumn.addView(statusText, row(8))
+        leftColumn.addView(label("Version " + BuildConfig.VERSION_NAME, 11f, Color.rgb(140, 140, 140)), row(8))
+
+        // Not in a room yet
+        startColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        startColumn.addView(button("Host game") {
+            val name = playerName()
+            players.clear()
+            myId = 0
+            players[0] = Player(0, name, 0)
+            inRoom = true
+            net.host(name)
+            refreshLobby()
+        }, row(0))
+        startColumn.addView(button("Join game") {
+            statusText.text = "Starting…"
+            net.join(playerName())
+        }, row(4))
+        startColumn.addView(button("Practice on my own") {
+            val name = playerName()
+            net.stop()
+            players.clear()
+            myId = 0
+            players[0] = Player(0, name, 0)
+            players[PRACTICE_ID] = Player(PRACTICE_ID, "Practice target", 1)
+            mode = GameMode.FFA
+            weaponSet = WeaponSet.ALL
+            beginMatch()
+        }, row(4))
+
+        // In a room: the match settings (the host's to change) and the way out
+        roomColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        modeBtn = button("") {
+            mode = GameMode.values()[(mode.ordinal + 1) % GameMode.values().size]
+            sendConfig()
+        }
+        gunsBtn = button("") {
+            weaponSet = WeaponSet.values()[(weaponSet.ordinal + 1) % WeaponSet.values().size]
+            sendConfig()
+        }
+        lengthBtn = button("") {
+            matchMinutes = MATCH_LENGTHS[(MATCH_LENGTHS.indexOf(matchMinutes) + 1) % MATCH_LENGTHS.size]
+            sendConfig()
+        }
+        teamBtn = button("") { switchTeam() }
+        startBtn = button("Start match") { hostStart() }
+        roomColumn.addView(modeBtn, slimRow(0))
+        roomColumn.addView(gunsBtn, slimRow(2))
+        roomColumn.addView(lengthBtn, slimRow(2))
+        roomColumn.addView(teamBtn, slimRow(2))
+        roomColumn.addView(startBtn, slimRow(2))
+        roomColumn.addView(button("Leave") { leaveSession("Left the room.") }, slimRow(2))
+
+        // In a room: who's here. Tap a name to scan that player.
+        playersColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        playersColumn.addView(label("PLAYERS", 12f, Color.rgb(170, 170, 170), bold = true), row(0))
+        for (i in 0 until Net.MAX_PLAYERS) {
+            val rowView = TextView(this).apply {
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), 0, dp(8), 0)
+                setOnClickListener {
+                    val p = players.values.elementAtOrNull(i)
+                    if (p != null && p.id != myId) startScan(p)
+                }
+            }
+            playerRows += rowView
+            playersColumn.addView(rowView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply {
+                topMargin = dp(2)
+            })
+        }
+        playersHint = label("", 11f, Color.rgb(170, 170, 170))
+        playersColumn.addView(playersHint, row(4))
+
+        lobby.addView(leftColumn, LinearLayout.LayoutParams(dp(228), ViewGroup.LayoutParams.WRAP_CONTENT))
+        lobby.addView(startColumn, LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(20)
+        })
+        lobby.addView(roomColumn, LinearLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(20)
+        })
+        lobby.addView(playersColumn, LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(18)
+        })
+
+        root.addView(lobby, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+    }
+
+    /** The leaderboard shown when a match ends. */
+    private fun buildResults(root: FrameLayout) {
+        results = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(26), dp(16), dp(26), dp(14))
+            background = panelBackground()
+            visibility = View.GONE
+        }
+        resultsTitle = label("MATCH OVER", 24f, Color.WHITE, bold = true)
+        results.addView(resultsTitle, row(0))
+        resultsBody = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        results.addView(resultsBody, row(10))
+        results.addView(button("Back to the room") { closeResults() }, LinearLayout.LayoutParams(dp(220), dp(44)).apply {
+            topMargin = dp(12)
+        })
+        root.addView(results, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+    }
+
+    private fun panelBackground() = GradientDrawable().apply {
+        setColor(Color.argb(220, 0, 0, 0))
+        cornerRadius = dp(18).toFloat()
+    }
+
+    private fun label(value: String, sizeSp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = value
+        setTextColor(color)
+        textSize = sizeSp
+        gravity = Gravity.CENTER
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun button(value: String, onTap: () -> Unit) = Button(this).apply {
+        text = value
+        isAllCaps = false
+        setOnClickListener { onTap() }
     }
 
     /** A round, see-through button with a white rim. */
-    private fun roundButton(label: String, sizeSp: Float, fillColor: Int, rimDp: Int): TextView {
+    private fun roundButton(value: String, sizeSp: Float, fillColor: Int, rimDp: Int): TextView {
         return TextView(this).apply {
-            text = label
+            text = value
             gravity = Gravity.CENTER
             textSize = sizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -356,9 +553,15 @@ class MainActivity : ComponentActivity(), Net.Listener {
         ViewGroup.LayoutParams.MATCH_PARENT
     )
 
-    private fun lobbyRow(topMarginDp: Int) = LinearLayout.LayoutParams(
+    private fun row(topMarginDp: Int) = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = dp(topMarginDp) }
+
+    /** A shorter button row, so six of them fit on a sideways phone. */
+    private fun slimRow(topMarginDp: Int) = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        dp(42)
     ).apply { topMargin = dp(topMarginDp) }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -369,7 +572,22 @@ class MainActivity : ComponentActivity(), Net.Listener {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    /** Shows the buttons that make sense right now and highlights the gun in hand. */
+    /** The name in the box, tidied and remembered for next time. Also puts the keyboard away. */
+    private fun playerName(): String {
+        val typed = cleanName(nameField.text.toString())
+        prefs.edit().putString(PREF_NAME, typed).apply()
+        nameField.clearFocus()
+        val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        keyboard?.hideSoftInputFromWindow(nameField.windowToken, 0)
+        hideSystemBars()
+        return if (typed.isNotEmpty()) typed else "Player " + (Build.MODEL ?: "").takeLast(4).trim()
+    }
+
+    /** Names travel inside the messages, so the separator characters are taken out. */
+    private fun cleanName(raw: String): String =
+        raw.replace(":", "").replace(";", "").replace(",", "").trim().take(MAX_NAME_LENGTH)
+
+    /** Shows the game buttons that make sense right now and highlights the gun in hand. */
     private fun refreshControls() {
         val game = if (inGame) View.VISIBLE else View.GONE
         weaponBar.visibility = game
@@ -382,13 +600,67 @@ class MainActivity : ComponentActivity(), Net.Listener {
         scopeBtn.background = circle(if (scoped) Color.argb(220, 255, 159, 10) else BUTTON_GREY, 2)
 
         for ((i, chip) in chips.withIndex()) {
-            val selected = i == weapon.ordinal
+            val w = Weapon.values()[i]
+            chip.visibility = if (weaponSet.allowed.contains(w)) View.VISIBLE else View.GONE
+            val selected = w == weapon
             chip.setTextColor(if (selected) Color.BLACK else Color.WHITE)
             chip.background = GradientDrawable().apply {
                 cornerRadius = dp(10).toFloat()
                 setColor(if (selected) Color.argb(235, 255, 255, 255) else Color.argb(120, 0, 0, 0))
                 setStroke(dp(1), Color.argb(if (selected) 255 else 90, 255, 255, 255))
             }
+        }
+    }
+
+    /** Redraws the start screen from the room as it stands. */
+    @SuppressLint("SetTextI18n")
+    private fun refreshLobby() {
+        val room = if (inRoom) View.VISIBLE else View.GONE
+        startColumn.visibility = if (inRoom) View.GONE else View.VISIBLE
+        roomColumn.visibility = room
+        playersColumn.visibility = room
+        nameField.isEnabled = !inRoom
+
+        val host = net.isHost
+        modeBtn.text = "Mode: " + mode.label
+        gunsBtn.text = "Guns: " + weaponSet.label
+        lengthBtn.text = "Length: $matchMinutes min"
+        modeBtn.isEnabled = host
+        gunsBtn.isEnabled = host
+        lengthBtn.isEnabled = host
+        val myTeam = me()?.team ?: 0
+        teamBtn.visibility = if (mode == GameMode.TEAMS) View.VISIBLE else View.GONE
+        teamBtn.text = "My team: " + Teams.NAMES[myTeam]
+        teamBtn.setTextColor(Teams.COLORS[myTeam])
+        startBtn.visibility = if (host) View.VISIBLE else View.GONE
+
+        val list = players.values.toList()
+        val needScans = list.size >= 3
+        for ((i, rowView) in playerRows.withIndex()) {
+            val p = list.getOrNull(i)
+            if (p == null) {
+                rowView.text = ""
+                rowView.background = null
+                continue
+            }
+            val who = if (p.id == myId) p.name + " (you)" else p.name
+            val scanned = when {
+                !needScans -> ""
+                p.look != null -> "  ✓"
+                p.id == myId -> "  not scanned"
+                else -> "  tap to scan"
+            }
+            rowView.text = who + scanned
+            rowView.setTextColor(if (mode == GameMode.TEAMS) Teams.COLORS[p.team] else Color.WHITE)
+            rowView.background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.argb(70, 255, 255, 255))
+            }
+        }
+        playersHint.text = when {
+            !needScans -> "With 3 or more players, each one gets scanned so the game can tell them apart."
+            host -> "Tap a name and point your phone at that player. Someone else has to scan you."
+            else -> "Tap a name and point your phone at that player."
         }
     }
 
@@ -485,53 +757,205 @@ class MainActivity : ComponentActivity(), Net.Listener {
         applyZoom()
     }
 
-    // ------------------------------------------------------------------ game
+    // ------------------------------------------------------------------ room
+
+    private fun me(): Player? = players[myId]
+
+    /** To every other phone. A joiner's messages go to the host, who passes them on. */
+    private fun send(msg: String) = net.sendToAll(msg)
+
+    private fun configMessage() = "CFG:" + mode.ordinal + ":" + weaponSet.ordinal + ":" + matchMinutes
+
+    /** Host: a setting changed. */
+    private fun sendConfig() {
+        if (!net.isHost) return
+        send(configMessage())
+        refreshLobby()
+    }
+
+    /** Host: the list of players changed. */
+    private fun sendRoster() {
+        if (!net.isHost) return
+        send("ROSTER:" + players.values.joinToString(";") { it.id.toString() + "," + it.name + "," + it.team })
+        refreshLobby()
+    }
+
+    private fun switchTeam() {
+        val mine = me() ?: return
+        val next = 1 - mine.team
+        if (net.isHost) {
+            mine.team = next
+            sendRoster()
+        } else {
+            send("REQTEAM:$myId:$next")
+        }
+    }
+
+    private fun readConfig(parts: List<String>) {
+        mode = GameMode.values().getOrNull(parts.getOrNull(1)?.toIntOrNull() ?: 0) ?: GameMode.FFA
+        weaponSet = WeaponSet.values().getOrNull(parts.getOrNull(2)?.toIntOrNull() ?: 0) ?: WeaponSet.ALL
+        matchMinutes = parts.getOrNull(3)?.toIntOrNull() ?: 5
+    }
+
+    private fun readRoster(text: String) {
+        val seen = HashSet<Int>()
+        for (entry in text.split(";")) {
+            val f = entry.split(",")
+            val id = f.getOrNull(0)?.toIntOrNull() ?: continue
+            val name = f.getOrNull(1) ?: continue
+            val team = (f.getOrNull(2)?.toIntOrNull() ?: 0).coerceIn(0, 1)
+            val known = players[id]
+            if (known != null) {
+                known.name = name
+                known.team = team
+            } else {
+                players[id] = Player(id, name, team)
+            }
+            seen += id
+        }
+        players.keys.retainAll(seen)
+    }
+
+    /** Host: checks everyone is ready, then starts the match on every phone. */
+    private fun hostStart() {
+        if (!net.isHost) return
+        if (players.size < 2) {
+            statusText.text = "Nobody has joined yet."
+            return
+        }
+        if (players.size >= 3) {
+            val missing = players.values.filter { it.look == null }.map { it.name }
+            if (missing.isNotEmpty()) {
+                statusText.text = "Still to scan: " + missing.joinToString(", ")
+                return
+            }
+        }
+        if (mode == GameMode.TEAMS && players.values.map { it.team }.distinct().size < 2) {
+            statusText.text = "Both teams need at least one player."
+            return
+        }
+        net.closeRoom()
+        send("START:" + mode.ordinal + ":" + weaponSet.ordinal + ":" + matchMinutes)
+        beginMatch()
+    }
+
+    private fun startScan(target: Player) {
+        if (inGame || !inRoom) return
+        scanTarget = target.id
+        scanSamples.clear()
+        lastScanLook = null
+        lobby.visibility = View.GONE
+        hud.scanName = target.name
+        hud.scanProgress = 0f
+        handler.removeCallbacks(scanTick)
+        handler.post(scanTick)
+    }
+
+    private fun finishScan() {
+        val target = players[scanTarget]
+        if (target != null && scanSamples.isNotEmpty()) {
+            val look = Signature.average(scanSamples)
+            target.look = look
+            send("LOOK:" + target.id + ":" + Signature.encode(look))
+            statusText.text = "Scanned ${target.name}."
+        }
+        stopScan()
+    }
+
+    private fun stopScan() {
+        scanTarget = -1
+        handler.removeCallbacks(scanTick)
+        hud.scanName = ""
+        if (!inGame && results.visibility != View.VISIBLE) lobby.visibility = View.VISIBLE
+        refreshLobby()
+    }
+
+    /** Drops the link to the other phones and goes back to the first screen. */
+    private fun leaveSession(message: String) {
+        handler.removeCallbacksAndMessages(null)
+        net.stop()
+        inGame = false
+        inRoom = false
+        triggerHeld = false
+        scoped = false
+        scanTarget = -1
+        hud.scanName = ""
+        hud.matchEndsAt = 0L
+        players.clear()
+        weaponSet = WeaponSet.ALL
+        applyZoom()
+        results.visibility = View.GONE
+        lobby.visibility = View.VISIBLE
+        statusText.text = message
+        pushHud()
+        refreshControls()
+        refreshLobby()
+    }
+
+    // ----------------------------------------------------------------- match
 
     private fun refillAll() {
         for (w in Weapon.values()) ammo[w.ordinal] = w.magSize
         reloading = false
     }
 
-    private fun startGame(footer: String) {
+    private fun beginMatch() {
         handler.removeCallbacksAndMessages(null)
+        scanTarget = -1
+        hud.scanName = ""
         inGame = true
         alive = true
         triggerHeld = false
         scoped = false
-        weapon = Weapon.PISTOL
+        weapon = weaponSet.allowed.first()
         health = MAX_HEALTH
-        kills = 0
-        deaths = 0
         stunnedUntil = 0L
         readyAt = 0L
-        enemyHealth = MAX_HEALTH
-        hud.enemyHealth = MAX_HEALTH
-        enemyDownUntil = 0L
+        lastTargetId = -1
+        lastHitBy = -1
         zoomIndex = DEFAULT_ZOOM_INDEX
+        for (p in players.values) {
+            p.health = MAX_HEALTH
+            p.downUntil = 0L
+            p.kills = 0
+            p.deaths = 0
+        }
         refillAll()
         applyZoom()
-        hud.footer = footer
+
+        if (net.connected) {
+            val length = matchMinutes * 60_000L
+            hud.matchEndsAt = SystemClock.elapsedRealtime() + length
+            // The host's clock is the one that counts: it tells everyone when the match is over.
+            if (net.isHost) handler.postDelayed(endMatch, length)
+        } else {
+            hud.matchEndsAt = 0L
+        }
+        hud.clearFeed()
         hud.weaponSwitched()
+        updateFooter()
         lobby.visibility = View.GONE
+        results.visibility = View.GONE
         pushHud()
         refreshControls()
     }
 
-    private fun leaveGame(message: String) {
-        handler.removeCallbacksAndMessages(null)
-        net.stop()
-        inGame = false
-        triggerHeld = false
-        scoped = false
-        applyZoom()
-        lobby.visibility = View.VISIBLE
-        statusText.text = message
-        pushHud()
-        refreshControls()
+    /** The line under the weapon picker: the kind of match, or the team score. */
+    private fun updateFooter() {
+        hud.footer = when {
+            !net.connected -> "Practice: no opponent"
+            mode == GameMode.TEAMS -> {
+                val mine = me()?.team ?: 0
+                Teams.NAMES[0] + " " + teamKills(0) + " – " + teamKills(1) + " " + Teams.NAMES[1] + "   ·   you're " + Teams.NAMES[mine]
+            }
+            else -> "Free for all  ·  " + players.size + " players"
+        }
     }
+
+    private fun teamKills(team: Int): Int = players.values.filter { it.team == team }.sumOf { it.kills }
 
     private fun selectWeapon(next: Weapon) {
-        if (!inGame || !alive || next == weapon) return
+        if (!inGame || !alive || next == weapon || !weaponSet.allowed.contains(next)) return
         handler.removeCallbacks(reloadDone)
         reloading = false
         triggerUp()
@@ -577,34 +1001,76 @@ class MainActivity : ComponentActivity(), Net.Listener {
         vibrate(if (weapon == Weapon.SNIPER) 60L else 25L)
         hud.kick(weapon.kick)
 
-        // A body under the crosshair is a hit, unless the other player is knocked out right now.
         val zone = aim.current(AIM_FRESH_MS)
-        if (zone != PoseAim.Zone.NONE && now >= enemyDownUntil) {
-            // If their phone never told us they got back up, assume they have.
-            if (enemyHealth <= 0) {
-                enemyHealth = MAX_HEALTH
-                hud.enemyHealth = MAX_HEALTH
-            }
-            val head = zone == PoseAim.Zone.HEAD
-            val damage = if (head) weapon.headDamage else weapon.bodyDamage
-            enemyHealth = max(0, enemyHealth - damage)
-            hud.showHit(head)
-            hud.showEnemyHealth(enemyHealth)
-            sfx.ding()
-            if (net.connected) {
-                net.send("HIT:$damage")
-            } else if (enemyHealth == 0) {
-                // Practice: nobody to report back, so count the knock-out here.
-                kills++
-                hud.showKill()
-                enemyDownUntil = now + PRACTICE_RESPAWN_MS
-                handler.removeCallbacks(practiceRespawn)
-                handler.postDelayed(practiceRespawn, PRACTICE_RESPAWN_MS)
-            }
-        }
+        if (zone != PoseAim.Zone.NONE) landShot(zone == PoseAim.Zone.HEAD, now)
 
         if (ammo[weapon.ordinal] == 0) reload()
         pushHud()
+    }
+
+    /** There's a body under the crosshair: work out whose it is and hit them. */
+    private fun landShot(head: Boolean, now: Long) {
+        val target = pickTarget(now)
+        if (target == null) {
+            hud.showNote("CAN'T TELL WHO THAT IS")
+            return
+        }
+        if (mode == GameMode.TEAMS && net.connected && target.team == me()?.team) {
+            hud.showNote("FRIENDLY")
+            return
+        }
+        // Knocked-out players can't be hit until they're back.
+        if (now < target.downUntil) return
+
+        lastTargetId = target.id
+        lastTargetAt = now
+        val damage = if (head) weapon.headDamage else weapon.bodyDamage
+        val before = target.health
+        target.health = max(0, before - damage)
+        hud.showHit(head)
+        hud.showEnemyHealth(target.name, before, target.health)
+        sfx.ding()
+
+        if (net.connected) {
+            send("HIT:" + myId + ":" + target.id + ":" + damage + ":" + weapon.ordinal + ":" + (if (head) 1 else 0))
+        } else if (target.health == 0) {
+            // Practice: nobody to report back, so the knock-out is counted here.
+            knockedOut(target.id, myId, weapon.ordinal, head)
+            target.downUntil = now + PRACTICE_RESPAWN_MS
+            handler.removeCallbacks(practiceRespawn)
+            handler.postDelayed(practiceRespawn, PRACTICE_RESPAWN_MS)
+        }
+    }
+
+    /**
+     * Whose body is under the crosshair? With one other player it can only be them.
+     * With more, it's the player whose scanned clothes look most like what the camera sees.
+     */
+    private fun pickTarget(now: Long): Player? {
+        val others = players.values.filter { it.id != myId }
+        if (others.isEmpty()) return null
+        if (others.size == 1) return others[0]
+
+        val seen = aim.currentLook(AIM_FRESH_MS)
+        if (seen == null) {
+            // Too close or cut off to read their clothes: carry on with whoever we were just hitting.
+            val last = players[lastTargetId]
+            return if (last != null && now - lastTargetAt < STICKY_TARGET_MS) last else null
+        }
+        val myTeam = me()?.team ?: 0
+        var best: Player? = null
+        var bestScore = -1f
+        for (p in others) {
+            val look = p.look ?: continue
+            var score = Signature.similarity(seen, look)
+            // In a team match, lean toward it being an enemy: you're aiming at them, after all.
+            if (mode == GameMode.TEAMS && p.team == myTeam) score -= FRIEND_MARGIN
+            if (score > bestScore) {
+                bestScore = score
+                best = p
+            }
+        }
+        return best
     }
 
     private fun reload() {
@@ -620,11 +1086,17 @@ class MainActivity : ComponentActivity(), Net.Listener {
         handler.postDelayed(reloadDone, weapon.reloadMs)
     }
 
-    private fun takeHit(damage: Int) {
+    private fun takeHit(damage: Int, shooter: Int, weaponIndex: Int, head: Boolean) {
         if (!inGame || !alive) return
+        lastHitBy = shooter
+        lastHitWeapon = weaponIndex
+        lastHitHead = head
         health = max(0, health - damage)
+        me()?.health = health
         hud.flashDamage()
         vibrate(180)
+        // Tell everyone how much health is left, for the bar that pops up on the shooter's screen.
+        send("HP:$myId:$health")
         if (health == 0) {
             die()
         } else {
@@ -632,8 +1104,6 @@ class MainActivity : ComponentActivity(), Net.Listener {
             stunnedUntil = SystemClock.elapsedRealtime() + STUN_MS
             triggerUp()
         }
-        // Tell the shooter how much health is left, for the bar that pops up on their screen.
-        net.send("HP:$health")
         pushHud()
     }
 
@@ -641,8 +1111,6 @@ class MainActivity : ComponentActivity(), Net.Listener {
         alive = false
         reloading = false
         stunnedUntil = 0L
-        deaths++
-        net.send("KILL")
         triggerUp()
         handler.removeCallbacks(reloadDone)
         handler.removeCallbacks(respawn)
@@ -650,12 +1118,100 @@ class MainActivity : ComponentActivity(), Net.Listener {
             scoped = false
             applyZoom()
         }
+        val head = if (lastHitHead) 1 else 0
+        send("DEAD:$myId:$lastHitBy:$lastHitWeapon:$head")
+        knockedOut(myId, lastHitBy, lastHitWeapon, lastHitHead)
+
+        // Who got us, and with what
+        hud.killedBy = players[lastHitBy]?.name ?: ""
+        val gun = Weapon.values().getOrNull(lastHitWeapon)
+        hud.killedWith = when {
+            gun == null -> ""
+            lastHitHead -> gun.label + "  ·  HEADSHOT"
+            else -> gun.label
+        }
         hud.respawnAt = SystemClock.elapsedRealtime() + RESPAWN_MS
         handler.postDelayed(respawn, RESPAWN_MS)
         refreshControls()
     }
 
+    /** Someone was knocked out. Every phone hears about every knock-out, so the scores agree. */
+    private fun knockedOut(victimId: Int, killerId: Int, weaponIndex: Int, head: Boolean) {
+        val victim = players[victimId]
+        val killer = players[killerId]
+        if (victim != null) {
+            victim.deaths++
+            victim.health = 0
+            if (victimId != myId) victim.downUntil = SystemClock.elapsedRealtime() + RESPAWN_MS + 500L
+        }
+        if (killer != null) killer.kills++
+
+        val gun = Weapon.values().getOrNull(weaponIndex)?.label ?: ""
+        val how = if (head) "  · headshot" else if (gun.isNotEmpty()) "  · " + gun.lowercase() else ""
+        hud.addFeed((killer?.name ?: "?") + "  ▸  " + (victim?.name ?: "?") + how)
+        if (killerId == myId && victim != null) {
+            hud.showEnemyHealth(victim.name, 0, 0)
+            hud.showKill(victim.name)
+        }
+        updateFooter()
+        pushHud()
+    }
+
+    /** The match is over: show who did best. */
+    @SuppressLint("SetTextI18n")
+    private fun showResults() {
+        handler.removeCallbacksAndMessages(null)
+        inGame = false
+        triggerHeld = false
+        scoped = false
+        applyZoom()
+        hud.matchEndsAt = 0L
+
+        val ranked = players.values.sortedWith(compareByDescending<Player> { it.kills }.thenBy { it.deaths })
+        if (mode == GameMode.TEAMS) {
+            val red = teamKills(0)
+            val blue = teamKills(1)
+            val verdict = when {
+                red > blue -> Teams.NAMES[0] + " WINS"
+                blue > red -> Teams.NAMES[1] + " WINS"
+                else -> "DRAW"
+            }
+            resultsTitle.text = verdict + "     " + Teams.NAMES[0] + " " + red + " – " + blue + " " + Teams.NAMES[1]
+        } else {
+            val top = ranked.firstOrNull()
+            val tied = ranked.size > 1 && ranked[0].kills == ranked[1].kills && ranked[0].deaths == ranked[1].deaths
+            resultsTitle.text = if (top == null || tied) "MATCH OVER" else top.name.uppercase() + " WINS"
+        }
+
+        val text = StringBuilder()
+        text.append("    ").append("PLAYER".padEnd(MAX_NAME_LENGTH + 2)).append("KILLS  DEATHS\n")
+        for ((i, p) in ranked.withIndex()) {
+            val team = if (mode == GameMode.TEAMS) "  " + Teams.NAMES[p.team] else ""
+            val you = if (p.id == myId) "  ◂ you" else ""
+            text.append((i + 1).toString().padStart(2)).append(". ")
+                .append(p.name.padEnd(MAX_NAME_LENGTH + 2))
+                .append(p.kills.toString().padStart(4)).append(p.deaths.toString().padStart(8))
+                .append(team).append(you).append('\n')
+        }
+        resultsBody.text = text.toString().trimEnd()
+
+        lobby.visibility = View.GONE
+        results.visibility = View.VISIBLE
+        pushHud()
+        refreshControls()
+    }
+
+    /** From the leaderboard back to the room, ready for another match. */
+    private fun closeResults() {
+        results.visibility = View.GONE
+        lobby.visibility = View.VISIBLE
+        if (net.isHost) net.openRoom()
+        statusText.text = if (inRoom) "Ready for another match." else "One phone hosts, the others join."
+        refreshLobby()
+    }
+
     private fun pushHud() {
+        val mine = me()
         hud.inGame = inGame
         hud.alive = alive
         hud.reloading = reloading
@@ -664,8 +1220,8 @@ class MainActivity : ComponentActivity(), Net.Listener {
         hud.health = health
         hud.maxHealth = MAX_HEALTH
         hud.ammo = ammo[weapon.ordinal]
-        hud.kills = kills
-        hud.deaths = deaths
+        hud.kills = mine?.kills ?: 0
+        hud.deaths = mine?.deaths ?: 0
         hud.stunnedUntil = stunnedUntil
         hud.invalidate()
     }
@@ -694,40 +1250,111 @@ class MainActivity : ComponentActivity(), Net.Listener {
         return super.onKeyUp(keyCode, event)
     }
 
-    // ------------------------------------------------------- the other phone
+    // ------------------------------------------------------ the other phones
 
     override fun onNetStatus(text: String) {
         if (!inGame) statusText.text = text
     }
 
-    override fun onPeerConnected(name: String) {
-        startGame("Playing against $name")
+    /** Joiner: linked to the host. The host's WELCOME message comes next and puts us in the room. */
+    override fun onConnectedToHost() {
+        statusText.text = "Connected. Waiting for the host…"
     }
 
-    override fun onPeerDisconnected() {
-        if (inGame) leaveGame("The other phone dropped out.")
+    override fun onHostLost() {
+        leaveSession("The host dropped out.")
     }
 
-    override fun onMessage(msg: String) {
-        when {
-            msg.startsWith("HIT:") -> {
-                val damage = msg.substring(4).toIntOrNull() ?: return
-                takeHit(damage)
+    /** Host: a phone joined. Give it a number and bring it up to date. */
+    override fun onPeerJoined(endpoint: String, name: String) {
+        var id = 1
+        while (players.containsKey(id)) id++
+        val player = Player(id, cleanName(name).ifEmpty { "Player $id" }, id % 2)
+        player.endpoint = endpoint
+        players[id] = player
+
+        net.sendTo(endpoint, "WELCOME:$id")
+        net.sendTo(endpoint, configMessage())
+        sendRoster()
+        for (p in players.values) {
+            val look = p.look ?: continue
+            net.sendTo(endpoint, "LOOK:" + p.id + ":" + Signature.encode(look))
+        }
+        statusText.text = "${player.name} joined."
+    }
+
+    /** Host: a phone dropped out. */
+    override fun onPeerLeft(endpoint: String) {
+        val gone = players.values.firstOrNull { it.endpoint == endpoint } ?: return
+        players.remove(gone.id)
+        sendRoster()
+        if (inGame) {
+            hud.addFeed(gone.name + " left")
+            updateFooter()
+        } else {
+            statusText.text = "${gone.name} left."
+        }
+    }
+
+    override fun onMessage(from: String, msg: String) {
+        // The host passes everything on to the other phones, except requests meant only for it.
+        if (net.isHost && !msg.startsWith("REQ")) net.sendToAll(msg, except = from)
+
+        val parts = msg.split(":")
+        when (parts[0]) {
+            "WELCOME" -> {
+                myId = parts.getOrNull(1)?.toIntOrNull() ?: return
+                inRoom = true
+                statusText.text = "You're in. Waiting for the host to start."
+                refreshLobby()
             }
-            msg.startsWith("HP:") -> {
-                val value = msg.substring(3).toIntOrNull() ?: return
-                enemyHealth = value.coerceIn(0, MAX_HEALTH)
-                hud.enemyHealth = enemyHealth
-                if (enemyHealth == MAX_HEALTH) enemyDownUntil = 0L
+            "ROSTER" -> {
+                readRoster(msg.substringAfter(":"))
+                if (inGame) updateFooter() else refreshLobby()
             }
-            msg == "KILL" -> {
-                kills++
-                enemyHealth = 0
-                enemyDownUntil = SystemClock.elapsedRealtime() + RESPAWN_MS + 500L
-                hud.showEnemyHealth(0)
-                hud.showKill()
-                pushHud()
+            "CFG" -> {
+                readConfig(parts)
+                refreshLobby()
             }
+            "REQTEAM" -> {
+                if (!net.isHost) return
+                val id = parts.getOrNull(1)?.toIntOrNull() ?: return
+                players[id]?.team = (parts.getOrNull(2)?.toIntOrNull() ?: 0).coerceIn(0, 1)
+                sendRoster()
+            }
+            "LOOK" -> {
+                val id = parts.getOrNull(1)?.toIntOrNull() ?: return
+                players[id]?.look = Signature.decode(parts.getOrNull(2) ?: return)
+                if (!inGame) refreshLobby()
+            }
+            "START" -> {
+                readConfig(parts)
+                if (scanTarget >= 0) stopScan()
+                beginMatch()
+            }
+            "HIT" -> {
+                val shooter = parts.getOrNull(1)?.toIntOrNull() ?: return
+                val target = parts.getOrNull(2)?.toIntOrNull() ?: return
+                val damage = parts.getOrNull(3)?.toIntOrNull() ?: return
+                if (target == myId) {
+                    takeHit(damage, shooter, parts.getOrNull(4)?.toIntOrNull() ?: 0, parts.getOrNull(5) == "1")
+                }
+            }
+            "HP" -> {
+                val id = parts.getOrNull(1)?.toIntOrNull() ?: return
+                val value = (parts.getOrNull(2)?.toIntOrNull() ?: return).coerceIn(0, MAX_HEALTH)
+                val p = players[id] ?: return
+                p.health = value
+                if (value == MAX_HEALTH) p.downUntil = 0L
+                // If their bar is up on our screen, correct it to the real number.
+                if (id == lastTargetId) hud.enemyHealth = value
+            }
+            "DEAD" -> {
+                val victim = parts.getOrNull(1)?.toIntOrNull() ?: return
+                val killer = parts.getOrNull(2)?.toIntOrNull() ?: return
+                knockedOut(victim, killer, parts.getOrNull(3)?.toIntOrNull() ?: -1, parts.getOrNull(4) == "1")
+            }
+            "END" -> if (inGame) showResults()
         }
     }
 
@@ -737,6 +1364,7 @@ class MainActivity : ComponentActivity(), Net.Listener {
 
         /** In practice mode the pretend opponent is back this soon after being knocked out. */
         const val PRACTICE_RESPAWN_MS = 1500L
+        const val PRACTICE_ID = 99
 
         /** After taking a hit you can't shoot for this long. */
         const val STUN_MS = 3000L
@@ -750,6 +1378,21 @@ class MainActivity : ComponentActivity(), Net.Listener {
         /** Sniper scope zoom steps. The camera's own limit caps the top end. */
         val ZOOM_LEVELS = floatArrayOf(2f, 3f, 4f, 6f, 8f, 10f)
         const val DEFAULT_ZOOM_INDEX = 2
+
+        /** Match lengths the host can pick, in minutes. */
+        val MATCH_LENGTHS = intArrayOf(3, 5, 10)
+
+        /** How many looks are averaged when a player is scanned. */
+        const val SCAN_SAMPLES = 10
+
+        /** With no clear view of their clothes, keep hitting the last player we hit for this long. */
+        const val STICKY_TARGET_MS = 3000L
+
+        /** In a team match a teammate has to look this much more like the body than any enemy to count as friendly. */
+        const val FRIEND_MARGIN = 0.08f
+
+        const val MAX_NAME_LENGTH = 12
+        private const val PREF_NAME = "player_name"
 
         private val BUTTON_GREY = Color.argb(170, 40, 40, 40)
     }

@@ -1,7 +1,6 @@
 package com.yardshooter.app
 
 import android.content.Context
-import android.os.Build
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
@@ -16,33 +15,52 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 
 /**
- * Links two phones directly over Bluetooth / Wi-Fi Direct. No router, no internet,
- * no server. One phone hosts, the other joins.
+ * Links the phones directly over Bluetooth / Wi-Fi Direct. No router, no internet,
+ * no server.
  *
- * First version: one opponent. The star layout is already the one that grows to
- * six players later.
+ * One phone hosts and up to five others join it, like spokes on a wheel. The
+ * joiners only talk to the host; the host passes messages on to everyone else
+ * (MainActivity does the passing on).
  */
 class Net(context: Context, private val listener: Listener) {
 
     interface Listener {
         fun onNetStatus(text: String)
-        fun onPeerConnected(name: String)
-        fun onPeerDisconnected()
-        fun onMessage(msg: String)
+
+        /** Joiner: we are linked to the host. */
+        fun onConnectedToHost()
+
+        /** Joiner: the host went away. */
+        fun onHostLost()
+
+        /** Host: another phone joined. [endpoint] is the handle to send to it. */
+        fun onPeerJoined(endpoint: String, name: String)
+
+        /** Host: a phone dropped out. */
+        fun onPeerLeft(endpoint: String)
+
+        fun onMessage(from: String, msg: String)
     }
 
     private val client = Nearby.getConnectionsClient(context)
     private val strategy = Strategy.P2P_STAR
-    private val myName: String = Build.MODEL ?: "Player"
+    private var myName = "Player"
 
-    private var peerId: String? = null
-    private var pendingName = "Player"
+    var isHost = false
+        private set
     private var joining = false
+    private var accepting = false
+    private val peers = LinkedHashSet<String>()
+    private val pendingNames = HashMap<String, String>()
+
+    /** True when at least one other phone is linked. */
+    val connected: Boolean
+        get() = peers.isNotEmpty()
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
-            listener.onMessage(String(bytes, Charsets.UTF_8))
+            listener.onMessage(endpointId, String(bytes, Charsets.UTF_8))
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {}
@@ -50,41 +68,43 @@ class Net(context: Context, private val listener: Listener) {
 
     private val lifecycle = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-            if (peerId != null) {
-                // Already in a game: two phones only for now.
+            if (isHost && (!accepting || peers.size >= MAX_PLAYERS - 1)) {
+                // Game already running, or the room is full.
                 client.rejectConnection(endpointId)
                 return
             }
-            pendingName = info.endpointName
-            listener.onNetStatus("Connecting to $pendingName…")
+            pendingNames[endpointId] = info.endpointName
+            if (!isHost) listener.onNetStatus("Connecting to ${info.endpointName}…")
             client.acceptConnection(endpointId, payloadCallback)
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            val name = pendingNames.remove(endpointId) ?: "Player"
             if (result.status.isSuccess) {
-                peerId = endpointId
-                joining = false
-                client.stopAdvertising()
-                client.stopDiscovery()
-                listener.onPeerConnected(pendingName)
-            } else {
+                peers.add(endpointId)
+                if (isHost) {
+                    listener.onPeerJoined(endpointId, name)
+                } else {
+                    joining = false
+                    client.stopDiscovery()
+                    listener.onConnectedToHost()
+                }
+            } else if (!isHost) {
                 listener.onNetStatus("Couldn't connect (code ${result.status.statusCode}). Trying again…")
                 if (joining) startDiscovery()
             }
         }
 
         override fun onDisconnected(endpointId: String) {
-            if (endpointId == peerId) {
-                peerId = null
-                listener.onPeerDisconnected()
-            }
+            if (!peers.remove(endpointId)) return
+            if (isHost) listener.onPeerLeft(endpointId) else listener.onHostLost()
         }
     }
 
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
-            if (peerId != null) return
-            listener.onNetStatus("Found ${info.endpointName}…")
+            if (peers.isNotEmpty()) return
+            listener.onNetStatus("Found ${info.endpointName}'s game…")
             client.stopDiscovery()
             client.requestConnection(myName, endpointId, lifecycle)
                 .addOnFailureListener { e ->
@@ -96,16 +116,30 @@ class Net(context: Context, private val listener: Listener) {
         override fun onEndpointLost(endpointId: String) {}
     }
 
-    fun host() {
+    /** Open a room. [name] is what the other phones will see you as. */
+    fun host(name: String) {
         stop()
-        val options = AdvertisingOptions.Builder().setStrategy(strategy).build()
-        client.startAdvertising(myName, SERVICE_ID, lifecycle, options)
-            .addOnSuccessListener { listener.onNetStatus("Hosting. Tap Join on the other phone.") }
-            .addOnFailureListener { e -> listener.onNetStatus("Couldn't host: ${e.message}") }
+        myName = name
+        isHost = true
+        openRoom()
     }
 
-    fun join() {
+    /** Host: let phones join (again, after a match). */
+    fun openRoom() {
+        if (!isHost || accepting) return
+        accepting = true
+        val options = AdvertisingOptions.Builder().setStrategy(strategy).build()
+        client.startAdvertising(myName, SERVICE_ID, lifecycle, options)
+            .addOnSuccessListener { listener.onNetStatus("Hosting. Everyone else taps Join.") }
+            .addOnFailureListener { e ->
+                accepting = false
+                listener.onNetStatus("Couldn't host: ${e.message}")
+            }
+    }
+
+    fun join(name: String) {
         stop()
+        myName = name
         joining = true
         startDiscovery()
     }
@@ -117,17 +151,31 @@ class Net(context: Context, private val listener: Listener) {
             .addOnFailureListener { e -> listener.onNetStatus("Couldn't search: ${e.message}") }
     }
 
-    val connected: Boolean
-        get() = peerId != null
+    /** Host: the match has started, so nobody new may join. */
+    fun closeRoom() {
+        accepting = false
+        client.stopAdvertising()
+    }
 
-    fun send(msg: String) {
-        val id = peerId ?: return
-        client.sendPayload(id, Payload.fromBytes(msg.toByteArray(Charsets.UTF_8)))
+    /** Sends to every linked phone, optionally skipping one (the phone the message came from). */
+    fun sendToAll(msg: String, except: String? = null) {
+        if (peers.isEmpty()) return
+        val targets = if (except == null) peers.toList() else peers.filter { it != except }
+        if (targets.isEmpty()) return
+        client.sendPayload(targets, Payload.fromBytes(msg.toByteArray(Charsets.UTF_8)))
+    }
+
+    fun sendTo(endpoint: String, msg: String) {
+        if (!peers.contains(endpoint)) return
+        client.sendPayload(endpoint, Payload.fromBytes(msg.toByteArray(Charsets.UTF_8)))
     }
 
     fun stop() {
         joining = false
-        peerId = null
+        accepting = false
+        isHost = false
+        peers.clear()
+        pendingNames.clear()
         client.stopAdvertising()
         client.stopDiscovery()
         client.stopAllEndpoints()
@@ -135,5 +183,6 @@ class Net(context: Context, private val listener: Listener) {
 
     companion object {
         private const val SERVICE_ID = "com.yardshooter.app.GAME"
+        const val MAX_PLAYERS = 6
     }
 }

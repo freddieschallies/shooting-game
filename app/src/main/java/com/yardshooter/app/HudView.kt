@@ -48,6 +48,26 @@ class HudView(context: Context) : View(context) {
 
     /** The other player's health, as far as this phone knows. */
     var enemyHealth = 100
+    var enemyName = ""
+
+    /** Shown while you're knocked out: who got you, and with what. */
+    var killedBy = ""
+    var killedWith = ""
+    private var killName = ""
+
+    /** The match ends at this time (0 = no clock). */
+    var matchEndsAt = 0L
+
+    /** Before the match: set to a player's name while scanning what they're wearing. */
+    var scanName = ""
+    var scanProgress = 0f
+
+    // Who knocked out who, newest last
+    private val feedText = ArrayList<String>()
+    private val feedTime = ArrayList<Long>()
+
+    private var noteText = ""
+    private var noteAt = -10000L
 
     /** Asked every frame: what is under the crosshair? */
     var aimZone: () -> PoseAim.Zone = { PoseAim.Zone.NONE }
@@ -91,17 +111,38 @@ class HudView(context: Context) : View(context) {
         damageAt = SystemClock.elapsedRealtime()
     }
 
-    /** A shot landed: pop the other player's health bar up for a moment, draining to [value]. */
-    fun showEnemyHealth(value: Int) {
-        val now = SystemClock.elapsedRealtime()
-        // Drain from the last value this phone knew down to the new one.
-        enemyFrom = max(enemyHealth, value)
-        enemyHealth = value
-        enemyShownAt = now
+    /** A shot landed on [name]: pop their health bar up for a moment, draining from [from] to [to]. */
+    fun showEnemyHealth(name: String, from: Int, to: Int) {
+        enemyName = name
+        enemyFrom = max(from, to)
+        enemyHealth = to
+        enemyShownAt = SystemClock.elapsedRealtime()
     }
 
-    /** You knocked the other player out. */
-    fun showKill() {
+    /** A line for the knock-out list, e.g. "Fred > Johan". */
+    fun addFeed(line: String) {
+        feedText.add(line)
+        feedTime.add(SystemClock.elapsedRealtime())
+        while (feedText.size > 4) {
+            feedText.removeAt(0)
+            feedTime.removeAt(0)
+        }
+    }
+
+    fun clearFeed() {
+        feedText.clear()
+        feedTime.clear()
+    }
+
+    /** A short grey message under the crosshair, e.g. "FRIENDLY". */
+    fun showNote(text: String) {
+        noteText = text
+        noteAt = SystemClock.elapsedRealtime()
+    }
+
+    /** You knocked [name] out. */
+    fun showKill(name: String) {
+        killName = name
         killAt = SystemClock.elapsedRealtime()
     }
 
@@ -119,7 +160,7 @@ class HudView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (inGame) drawGame(canvas)
+        if (inGame) drawGame(canvas) else if (scanName.isNotEmpty()) drawScan(canvas)
         // Redraw every frame so the crosshair follows what the camera sees.
         postInvalidateOnAnimation()
     }
@@ -168,6 +209,14 @@ class HudView(context: Context) : View(context) {
 
         drawEnemyBar(c, cx, cy, now)
 
+        if (now - noteAt in 0L..899L) {
+            text.textAlign = Paint.Align.CENTER
+            text.textSize = 16f * d
+            text.color = Color.rgb(200, 200, 200)
+            c.drawText(noteText, cx, cy + 40f * d, text)
+            text.color = Color.WHITE
+        }
+
         // Locked out after taking a hit
         if (stunned) {
             val secs = ceil((stunnedUntil - now) / 1000.0).toInt()
@@ -187,9 +236,20 @@ class HudView(context: Context) : View(context) {
             text.color = Color.WHITE
             text.textAlign = Paint.Align.CENTER
             text.textSize = 36f * d
-            c.drawText("YOU'RE OUT", cx, cy - 6f * d, text)
+            c.drawText("YOU'RE OUT", cx, cy - 34f * d, text)
+            if (killedBy.isNotEmpty()) {
+                text.textSize = 24f * d
+                text.color = RED
+                c.drawText("Killed by $killedBy", cx, cy + 4f * d, text)
+            }
+            if (killedWith.isNotEmpty()) {
+                text.textSize = 15f * d
+                text.color = Color.argb(220, 255, 255, 255)
+                c.drawText(killedWith, cx, cy + 30f * d, text)
+            }
+            text.color = Color.WHITE
             text.textSize = 18f * d
-            c.drawText("Back in $secs", cx, cy + 26f * d, text)
+            c.drawText("Back in $secs", cx, cy + 62f * d, text)
         }
     }
 
@@ -277,6 +337,11 @@ class HudView(context: Context) : View(context) {
             text.textSize = 13f * d
             text.color = Color.argb((255 * fade).toInt(), 255, 255, 255)
             c.drawText(enemyHealth.toString(), left + bw + 9f * d, top + bh, text)
+            if (enemyName.isNotEmpty()) {
+                text.textAlign = Paint.Align.CENTER
+                text.textSize = 12f * d
+                c.drawText(enemyName, cx, top - 8f * d, text)
+            }
         }
 
         val killAge = now - killAt
@@ -284,7 +349,8 @@ class HudView(context: Context) : View(context) {
             text.textAlign = Paint.Align.CENTER
             text.textSize = 24f * d
             text.color = GOLD
-            c.drawText("ELIMINATED", cx, cy - 112f * d, text)
+            val label = if (killName.isNotEmpty()) "ELIMINATED  $killName" else "ELIMINATED"
+            c.drawText(label, cx, cy - 124f * d, text)
         }
         text.color = Color.WHITE
     }
@@ -313,6 +379,44 @@ class HudView(context: Context) : View(context) {
         drawCross(c, cx, cy, gap, arm)
         fill.color = color
         c.drawCircle(cx, cy, 1.8f * d, fill)
+    }
+
+    /** Before the match: a crosshair and a progress bar while a player's clothes are scanned. */
+    private fun drawScan(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        val zone = aimZone()
+        val color = if (zone == PoseAim.Zone.NONE) Color.WHITE else GREEN
+
+        // A frame to stand the player in
+        line.color = Color.argb(160, 0, 0, 0)
+        line.strokeWidth = 5f * d
+        c.drawRoundRect(cx - 70f * d, cy - 130f * d, cx + 70f * d, cy + 130f * d, 16f * d, 16f * d, line)
+        line.color = color
+        line.strokeWidth = 2.5f * d
+        c.drawRoundRect(cx - 70f * d, cy - 130f * d, cx + 70f * d, cy + 130f * d, 16f * d, 16f * d, line)
+        fill.color = color
+        c.drawCircle(cx, cy, 3f * d, fill)
+
+        text.textAlign = Paint.Align.CENTER
+        text.color = Color.WHITE
+        text.textSize = 22f * d
+        c.drawText("Scanning $scanName", cx, 44f * d, text)
+        text.textSize = 14f * d
+        c.drawText("Stand back until their whole body is in the frame, dot on their chest.", cx, 68f * d, text)
+
+        val bw = 220f * d
+        val top = h - 54f * d
+        fill.color = Color.argb(150, 0, 0, 0)
+        c.drawRoundRect(cx - bw / 2f, top, cx + bw / 2f, top + 12f * d, 6f * d, 6f * d, fill)
+        if (scanProgress > 0f) {
+            fill.color = GREEN
+            c.drawRoundRect(cx - bw / 2f, top, cx - bw / 2f + bw * scanProgress.coerceIn(0f, 1f), top + 12f * d, 6f * d, 6f * d, fill)
+        }
+        text.textSize = 12f * d
+        c.drawText("Back button to cancel", cx, h - 22f * d, text)
     }
 
     private fun drawCross(c: Canvas, cx: Float, cy: Float, gap: Float, arm: Float) {
@@ -414,13 +518,40 @@ class HudView(context: Context) : View(context) {
         text.textAlign = Paint.Align.RIGHT
         c.drawText("DEATHS $deaths", w - m - 14f * d, top + 25f * d, text)
 
-        // Who you're playing, under the weapon picker
-        if (footer.isNotEmpty() && !scoped) {
-            text.textAlign = Paint.Align.CENTER
-            text.textSize = 12f * d
-            text.color = Color.argb(210, 255, 255, 255)
-            c.drawText(footer, cx, 72f * d, text)
+        // Match clock and score line, under the weapon picker
+        if (!scoped) {
+            var lineY = 74f * d
+            if (matchEndsAt > 0L) {
+                val left = max(0L, matchEndsAt - SystemClock.elapsedRealtime())
+                val secs = ceil(left / 1000.0).toInt()
+                text.textAlign = Paint.Align.CENTER
+                text.textSize = 17f * d
+                text.color = if (secs <= 30) RED else Color.WHITE
+                c.drawText(String.format(Locale.US, "%d:%02d", secs / 60, secs % 60), cx, lineY, text)
+                lineY += 17f * d
+            }
+            if (footer.isNotEmpty()) {
+                text.textAlign = Paint.Align.CENTER
+                text.textSize = 12f * d
+                text.color = Color.argb(210, 255, 255, 255)
+                c.drawText(footer, cx, lineY, text)
+            }
         }
+
+        // Knock-out list, under the score
+        val nowMs = SystemClock.elapsedRealtime()
+        var feedY = top + 60f * d
+        text.textAlign = Paint.Align.RIGHT
+        text.textSize = 12f * d
+        for (i in feedText.indices) {
+            val age = nowMs - feedTime[i]
+            if (age > FEED_MS) continue
+            val fade = if (age > FEED_MS - 500L) (FEED_MS - age) / 500f else 1f
+            text.color = Color.argb((235 * fade).toInt(), 255, 255, 255)
+            c.drawText(feedText[i], w - m - 4f * d, feedY, text)
+            feedY += 17f * d
+        }
+        text.color = Color.WHITE
 
         // Ammo, bottom left, beside the reload button
         val ax = m + 86f * d
@@ -452,6 +583,9 @@ class HudView(context: Context) : View(context) {
 
         /** How long the other player's health bar stays up after a hit. */
         const val ENEMY_BAR_MS = 900L
+
+        /** How long a line stays in the knock-out list. */
+        const val FEED_MS = 5000L
 
         private val RED = Color.rgb(255, 59, 48)
         private val GOLD = Color.rgb(255, 200, 0)

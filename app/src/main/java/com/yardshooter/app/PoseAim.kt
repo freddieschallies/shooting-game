@@ -43,6 +43,7 @@ class PoseAim : ImageAnalysis.Analyzer {
     private val lock = Any()
     private val zoneAt = Array(crops.size) { Zone.NONE }
     private val timeAt = LongArray(crops.size)
+    private val lookAt = arrayOfNulls<FloatArray>(crops.size)
     private var frame = 0
 
     /** What is under the crosshair right now, using results no older than [maxAgeMs]. */
@@ -53,6 +54,26 @@ class PoseAim : ImageAnalysis.Analyzer {
             for (i in crops.indices) {
                 if (now - timeAt[i] <= maxAgeMs && zoneAt[i].ordinal > best.ordinal) {
                     best = zoneAt[i]
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * The look (clothing colours) of the body under the crosshair, from the newest result no
+     * older than [maxAgeMs]. Null if no body is there, or not enough of it is in view to tell.
+     */
+    fun currentLook(maxAgeMs: Long): FloatArray? {
+        val now = SystemClock.elapsedRealtime()
+        var best: FloatArray? = null
+        var bestTime = 0L
+        synchronized(lock) {
+            for (i in crops.indices) {
+                val look = lookAt[i] ?: continue
+                if (zoneAt[i] != Zone.NONE && now - timeAt[i] <= maxAgeMs && timeAt[i] > bestTime) {
+                    best = look
+                    bestTime = timeAt[i]
                 }
             }
         }
@@ -85,16 +106,21 @@ class PoseAim : ImageAnalysis.Analyzer {
         val uprightW = if (rotation % 180 == 0) input.width else input.height
         val uprightH = if (rotation % 180 == 0) input.height else input.width
 
-        val zone = try {
+        var zone = Zone.NONE
+        var look: FloatArray? = null
+        try {
             // Blocking here is fine: this runs on the camera analysis thread, not the main thread.
             val pose = Tasks.await(detectors[level].process(InputImage.fromBitmap(input, rotation)))
-            hitZone(pose, uprightW / 2f, uprightH / 2f)
+            zone = hitZone(pose, uprightW / 2f, uprightH / 2f)
+            // Only when someone is in the crosshair: note what they're wearing, to tell players apart.
+            if (zone != Zone.NONE) look = Signature.compute(input, rotation, pose)
         } catch (e: Exception) {
-            Zone.NONE
+            zone = Zone.NONE
         }
 
         synchronized(lock) {
             zoneAt[level] = zone
+            lookAt[level] = look
             timeAt[level] = SystemClock.elapsedRealtime()
         }
 
